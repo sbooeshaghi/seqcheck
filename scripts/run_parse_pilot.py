@@ -535,7 +535,13 @@ def materialize_conditions(
             )
         )
         fixed_start, fixed_stop = READ_SPANS["linker-1"]
-        fixed_sequence = str(perturb.find_region(spec, "linker-1")["sequence"]).encode()
+        fixed_sequence = perturb.concrete_dna(
+            perturb.find_region(spec, "linker-1").get("sequence"),
+            "linker-1",
+        )
+        if perturb.find_read(spec, READ_ID).get("strand") == "neg":
+            fixed_sequence = perturb.reverse_complement(fixed_sequence)
+        fixed_sequence = fixed_sequence.encode()
         fixed_eligible = {
             index
             for index, record in enumerate(records)

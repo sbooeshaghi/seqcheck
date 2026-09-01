@@ -185,8 +185,13 @@ class ParsePilotTests(unittest.TestCase):
 
     def test_materializes_declared_errors_at_exact_fractions(self) -> None:
         clean = records()
+        spec = parse_spec()
+        for region_id in MODULE.FIXED_REGION_IDS:
+            region = MODULE.perturb.find_region(spec, region_id)
+            region["sequence"] = MODULE.perturb.reverse_complement(region["sequence"])
+        MODULE.perturb.recompute_joined_regions(spec)
         conditions = MODULE.materialize_conditions(
-            spec=parse_spec(),
+            spec=spec,
             records=clean,
             onlist_entries={"ACGTACGT"},
         )
