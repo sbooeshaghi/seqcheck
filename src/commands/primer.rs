@@ -1,12 +1,9 @@
-use crate::context::{
-    load_resolved_inputs, LoadedInputs, PrimerClassification, PrimerClassificationKind,
-};
+use crate::context::{load_resolved_inputs, LoadedInputs};
 use crate::report::{
     input_check_result, write_report, AssessmentType, AtomicResult, Report, ResultBuilder,
 };
-use crate::scan::{run_collector, FastqCollector};
-use crate::sequence::find_all_exact_hits;
-use crate::sequence::reverse_complement_sequence;
+use crate::scan::{run_collector, FastqCollector, FastqRecord};
+use crate::sequence::{find_all_exact_hits, is_concrete_dna, reverse_complement_sequence};
 use crate::CommonMetricArgs;
 use anyhow::Result;
 use seqspec::models::region_type::RegionTypeValue;
@@ -45,7 +42,6 @@ pub(crate) struct PrimerCollector {
     primer_sequence_type: String,
     primer_sequence: String,
     reverse_complement: String,
-    primer_classification: PrimerClassification,
     state: PrimerState,
 }
 
@@ -63,9 +59,7 @@ pub fn run(args: &PrimerArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&loaded.input_check, &loaded.inputs));
+    report.results.push(input_check_result(&loaded.input_check));
     report
         .results
         .extend(collect_results(&loaded, args.common.n_reads)?);
@@ -77,17 +71,26 @@ pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<Atom
     let mut results = Vec::new();
 
     for input in &loaded.inputs {
-        results.push(run_collector(input, n_reads, PrimerCollector::new(input))?);
+        if let Some(collector) = PrimerCollector::new(input) {
+            results.push(run_collector(input, n_reads, collector)?);
+        }
     }
 
     Ok(results)
 }
 
 impl PrimerCollector {
-    pub(crate) fn new(input: &crate::context::ResolvedInput) -> Self {
+    pub(crate) fn new(input: &crate::context::ResolvedInput) -> Option<Self> {
         let primer_region = input.primer_region.clone();
-        let primer_sequence = primer_region.sequence.clone();
-        Self {
+        let primer_sequence = primer_region.sequence.to_ascii_uppercase();
+        if primer_region.sequence_type != "fixed"
+            || primer_sequence.is_empty()
+            || !is_concrete_dna(&primer_sequence)
+        {
+            return None;
+        }
+
+        Some(Self {
             file_id: input.file_id(),
             read_id: input.read.read_id.clone(),
             primer_id: primer_region.region_id,
@@ -95,22 +98,19 @@ impl PrimerCollector {
             primer_sequence_type: primer_region.sequence_type,
             reverse_complement: reverse_complement_sequence(&primer_sequence),
             primer_sequence,
-            primer_classification: input.primer_classification.clone(),
             state: PrimerState::default(),
-        }
+        })
     }
 }
 
 impl FastqCollector for PrimerCollector {
     type Output = AtomicResult;
 
-    fn observe(&mut self, sequence: &str, _len: usize) -> Result<()> {
-        if !self.primer_classification.scannable {
-            return Ok(());
-        }
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        let sequence = record.sequence.to_ascii_uppercase();
 
-        let forward_hits = find_all_exact_hits(sequence, &self.primer_sequence);
-        let reverse_complement_hits = find_all_exact_hits(sequence, &self.reverse_complement);
+        let forward_hits = find_all_exact_hits(&sequence, &self.primer_sequence);
+        let reverse_complement_hits = find_all_exact_hits(&sequence, &self.reverse_complement);
 
         if forward_hits.contains(&0) {
             self.state.forward_start_hit_count += 1;
@@ -150,7 +150,6 @@ impl FastqCollector for PrimerCollector {
             &self.primer_region_type,
             &self.primer_sequence_type,
             &self.primer_sequence,
-            &self.primer_classification,
             sampled_count,
             &self.state,
         )
@@ -165,7 +164,6 @@ fn build_primer_result(
     primer_region_type: &RegionTypeValue,
     primer_sequence_type: &str,
     primer_sequence: &str,
-    primer_classification: &PrimerClassification,
     sampled_count: usize,
     state: &PrimerState,
 ) -> crate::report::AtomicResult {
@@ -206,154 +204,118 @@ fn build_primer_result(
         sampled_count,
         Some("count"),
     );
-    let classification_id = result.observed_scalar(
-        "primer_classification_kind",
-        "Primer classification derived from the referenced seqspec region.",
-        primer_kind_label(&primer_classification.kind),
-        None,
+    let forward_start_id = result.observed_scalar(
+        "forward_start_hit_count",
+        "Number of sampled reads with at least one exact forward hit at position 0.",
+        state.forward_start_hit_count,
+        Some("count"),
     );
-    let scannable_id = result.observed_scalar(
-        "primer_scannable",
-        "Whether the primer can be scanned as a concrete fixed motif.",
-        primer_classification.scannable,
-        None,
+    let forward_start_fraction_id = result.observed_scalar(
+        "forward_start_hit_fraction",
+        "Fraction of sampled reads with at least one exact forward hit at position 0.",
+        crate::report::fraction_or_none(state.forward_start_hit_count, sampled_count),
+        Some("fraction"),
     );
-    let reason_id = result.observed_scalar(
-        "primer_reason",
-        "Reason for the computed primer classification when one is available.",
-        primer_classification.reason.clone(),
-        None,
+    let forward_internal_id = result.observed_scalar(
+        "forward_internal_hit_count",
+        "Number of sampled reads with at least one exact forward hit after position 0.",
+        state.forward_internal_hit_count,
+        Some("count"),
     );
-
-    let mut observed_ids = vec![sampled_id, classification_id, scannable_id, reason_id];
-
-    if primer_classification.scannable {
-        let forward_start_id = result.observed_scalar(
-            "forward_start_hit_count",
-            "Number of sampled reads with at least one exact forward hit at position 0.",
-            state.forward_start_hit_count,
-            Some("count"),
-        );
-        let forward_start_fraction_id = result.observed_scalar(
-            "forward_start_hit_fraction",
-            "Fraction of sampled reads with at least one exact forward hit at position 0.",
-            crate::report::fraction(state.forward_start_hit_count, sampled_count),
-            Some("fraction"),
-        );
-        let forward_internal_id = result.observed_scalar(
-            "forward_internal_hit_count",
-            "Number of sampled reads with at least one exact forward hit after position 0.",
-            state.forward_internal_hit_count,
-            Some("count"),
-        );
-        let forward_internal_fraction_id = result.observed_scalar(
-            "forward_internal_hit_fraction",
-            "Fraction of sampled reads with at least one exact forward hit after position 0.",
-            crate::report::fraction(state.forward_internal_hit_count, sampled_count),
-            Some("fraction"),
-        );
-        let reverse_start_id = result.observed_scalar(
-            "reverse_complement_start_hit_count",
-            "Number of sampled reads with at least one exact reverse-complement hit at position 0.",
-            state.reverse_complement_start_hit_count,
-            Some("count"),
-        );
-        let reverse_start_fraction_id = result.observed_scalar(
-            "reverse_complement_start_hit_fraction",
-            "Fraction of sampled reads with at least one exact reverse-complement hit at position 0.",
-            crate::report::fraction(state.reverse_complement_start_hit_count, sampled_count),
-            Some("fraction"),
-        );
-        let reverse_internal_id = result.observed_scalar(
-            "reverse_complement_internal_hit_count",
-            "Number of sampled reads with at least one exact reverse-complement hit after position 0.",
-            state.reverse_complement_internal_hit_count,
-            Some("count"),
-        );
-        let reverse_internal_fraction_id = result.observed_scalar(
+    let forward_internal_fraction_id = result.observed_scalar(
+        "forward_internal_hit_fraction",
+        "Fraction of sampled reads with at least one exact forward hit after position 0.",
+        crate::report::fraction_or_none(state.forward_internal_hit_count, sampled_count),
+        Some("fraction"),
+    );
+    let reverse_start_id = result.observed_scalar(
+        "reverse_complement_start_hit_count",
+        "Number of sampled reads with at least one exact reverse-complement hit at position 0.",
+        state.reverse_complement_start_hit_count,
+        Some("count"),
+    );
+    let reverse_start_fraction_id = result.observed_scalar(
+        "reverse_complement_start_hit_fraction",
+        "Fraction of sampled reads with at least one exact reverse-complement hit at position 0.",
+        crate::report::fraction_or_none(state.reverse_complement_start_hit_count, sampled_count),
+        Some("fraction"),
+    );
+    let reverse_internal_id = result.observed_scalar(
+        "reverse_complement_internal_hit_count",
+        "Number of sampled reads with at least one exact reverse-complement hit after position 0.",
+        state.reverse_complement_internal_hit_count,
+        Some("count"),
+    );
+    let reverse_internal_fraction_id = result.observed_scalar(
             "reverse_complement_internal_hit_fraction",
             "Fraction of sampled reads with at least one exact reverse-complement hit after position 0.",
-            crate::report::fraction(state.reverse_complement_internal_hit_count, sampled_count),
+            crate::report::fraction_or_none(state.reverse_complement_internal_hit_count, sampled_count),
             Some("fraction"),
         );
-        let absent_id = result.observed_scalar(
-            "absent_count",
-            "Number of sampled reads with no exact forward or reverse-complement primer hit.",
-            state.absent_count,
-            Some("count"),
-        );
-        let absent_fraction_id = result.observed_scalar(
-            "absent_fraction",
-            "Fraction of sampled reads with no exact forward or reverse-complement primer hit.",
-            crate::report::fraction(state.absent_count, sampled_count),
-            Some("fraction"),
-        );
-        let forward_positions_id = result.observed_records(
-            "forward_hit_positions",
-            "Most frequent forward primer hit positions.",
-            top_positions(&state.forward_positions, TOP_POSITION_LIMIT),
-        );
-        let reverse_positions_id = result.observed_records(
-            "reverse_complement_hit_positions",
-            "Most frequent reverse-complement primer hit positions.",
-            top_positions(&state.reverse_complement_positions, TOP_POSITION_LIMIT),
-        );
-        observed_ids.extend([
-            forward_start_id,
-            forward_start_fraction_id,
-            forward_internal_id,
-            forward_internal_fraction_id,
-            reverse_start_id,
-            reverse_start_fraction_id,
-            reverse_internal_id,
-            reverse_internal_fraction_id,
-            absent_id,
-            absent_fraction_id,
-            forward_positions_id,
-            reverse_positions_id,
-        ]);
-    }
+    let absent_id = result.observed_scalar(
+        "absent_count",
+        "Number of sampled reads with no exact forward or reverse-complement primer hit.",
+        state.absent_count,
+        Some("count"),
+    );
+    let absent_fraction_id = result.observed_scalar(
+        "absent_fraction",
+        "Fraction of sampled reads with no exact forward or reverse-complement primer hit.",
+        crate::report::fraction_or_none(state.absent_count, sampled_count),
+        Some("fraction"),
+    );
+    let forward_positions_id = result.observed_records(
+        "forward_hit_positions",
+        "Most frequent forward primer hit positions.",
+        top_positions(&state.forward_positions, TOP_POSITION_LIMIT),
+    );
+    let reverse_positions_id = result.observed_records(
+        "reverse_complement_hit_positions",
+        "Most frequent reverse-complement primer hit positions.",
+        top_positions(&state.reverse_complement_positions, TOP_POSITION_LIMIT),
+    );
+    let observed_ids = vec![
+        sampled_id,
+        forward_start_id,
+        forward_start_fraction_id,
+        forward_internal_id,
+        forward_internal_fraction_id,
+        reverse_start_id,
+        reverse_start_fraction_id,
+        reverse_internal_id,
+        reverse_internal_fraction_id,
+        absent_id,
+        absent_fraction_id,
+        forward_positions_id,
+        reverse_positions_id,
+    ];
 
     let expected_ids = vec![region_type_id, sequence_type_id, sequence_id, length_id];
 
-    match primer_classification.kind {
-        PrimerClassificationKind::FixedScannable => {
-            if state.absent_count == sampled_count {
-                result.assessment(
-                    AssessmentType::Pass,
-                    "primer_absent_from_reads",
-                    "The primer motif is absent from the sampled reads, which is consistent with sequencing starting at the primer.",
-                    expected_ids,
-                    observed_ids,
-                );
-            } else {
-                result.assessment(
-                    AssessmentType::Interpretation,
-                    "primer_sequence_detected_in_reads",
-                    "The primer motif appears in some sampled reads. This can indicate shifted geometry, readthrough, or primer sequence carried into the read.",
-                    expected_ids,
-                    observed_ids,
-                );
-            }
-        }
-        PrimerClassificationKind::GhostPrimer => {
-            result.assessment(
-                AssessmentType::Interpretation,
-                "ghost_primer_anchor",
-                "The read is anchored by a zero-length ghost primer. This is allowed for projection but cannot be scanned as a sequence motif.",
-                expected_ids,
-                observed_ids,
-            );
-        }
-        PrimerClassificationKind::NonScannablePrimer => {
-            result.assessment(
-                AssessmentType::Warning,
-                "non_scannable_primer",
-                "The region referenced by primer_id is not a concrete fixed primer and cannot be scanned as an anchor motif.",
-                expected_ids,
-                observed_ids,
-            );
-        }
+    if sampled_count == 0 {
+        result.assessment(
+            AssessmentType::Warning,
+            "no_reads_observed",
+            "No FASTQ records were observed; primer sequence could not be checked.",
+            expected_ids,
+            observed_ids,
+        );
+    } else if state.absent_count == sampled_count {
+        result.assessment(
+            AssessmentType::Pass,
+            "primer_absent_from_reads",
+            "The primer motif is absent from the sampled reads, which is consistent with sequencing starting at the primer.",
+            expected_ids,
+            observed_ids,
+        );
+    } else {
+        result.assessment(
+            AssessmentType::Interpretation,
+            "primer_sequence_detected_in_reads",
+            "The primer motif appears in some sampled reads. This can indicate shifted geometry, readthrough, or primer sequence carried into the read.",
+            expected_ids,
+            observed_ids,
+        );
     }
 
     result.build()
@@ -376,14 +338,6 @@ fn top_positions(counts: &HashMap<usize, usize>, limit: usize) -> Vec<PositionCo
     });
     items.truncate(limit);
     items
-}
-
-fn primer_kind_label(kind: &PrimerClassificationKind) -> &'static str {
-    match kind {
-        PrimerClassificationKind::FixedScannable => "fixed_scannable",
-        PrimerClassificationKind::GhostPrimer => "ghost_primer",
-        PrimerClassificationKind::NonScannablePrimer => "non_scannable_primer",
-    }
 }
 
 #[cfg(test)]

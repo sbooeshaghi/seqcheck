@@ -1,0 +1,60 @@
+seqspec_version: 0.5.0
+assay_id: partial-fixed
+name: Partial Fixed Region Fixture
+doi: https://doi.org/10.0000/partial-fixed
+date: 1 September 2026
+description: Fixture for a read that ends inside a fixed region
+modalities:
+  - rna
+lib_struct: ""
+sequence_protocol: Custom
+sequence_kit: Custom
+library_protocol: Custom
+library_kit: Custom
+sequence_spec:
+  - read_id: partial_R1
+    name: Partial Read
+    modality: rna
+    primer_id: primer
+    min_len: 1
+    max_len: 1
+    strand: pos
+    files:
+      - file_id: partial.fastq
+        filename: partial.fastq
+        filetype: fastq
+        filesize: 0
+        url: fastqs/partial.fastq
+        urltype: local
+        md5: a3f7622553740bc47ca167b8e11e57c8
+library_spec:
+  - region_id: rna
+    region_type:
+      - RGN:unknown:unclassified
+    name: Partial RNA
+    sequence_type: joined
+    sequence: AAAATT
+    min_len: 6
+    max_len: 6
+    onlist: null
+    regions:
+      - region_id: primer
+        region_type:
+          - RGN:technical:primer
+        name: Primer
+        sequence_type: fixed
+        sequence: AAAA
+        min_len: 4
+        max_len: 4
+        onlist: null
+        regions: []
+      - region_id: linker
+        region_type:
+          - RGN:technical:linker
+        name: Linker
+        sequence_type: fixed
+        sequence: TT
+        min_len: 2
+        max_len: 2
+        onlist: null
+        regions: []

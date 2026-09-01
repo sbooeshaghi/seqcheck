@@ -1,0 +1,95 @@
+seqspec_version: 0.5.0
+assay_id: overlap
+name: Operational overlap fixture
+doi: https://doi.org/10.0000/overlap
+date: 1 September 2026
+description: Paired positive- and negative-strand reads that observe one shared region
+modalities:
+  - rna
+lib_struct: ""
+sequence_protocol: Custom
+sequence_kit: Custom
+library_protocol: Custom
+library_kit: Custom
+sequence_spec:
+  - read_id: overlap_R1
+    name: Overlap Read 1
+    modality: rna
+    primer_id: primer_left
+    min_len: 6
+    max_len: 6
+    strand: pos
+    files:
+      - file_id: overlap_R1.fastq
+        filename: overlap_R1.fastq
+        filetype: fastq
+        filesize: 0
+        url: fastqs/overlap_R1.fastq
+        urltype: local
+        md5: 132e059c497d953782be5d4f45d4d4b5
+  - read_id: overlap_R2
+    name: Overlap Read 2
+    modality: rna
+    primer_id: primer_right
+    min_len: 6
+    max_len: 6
+    strand: neg
+    files:
+      - file_id: overlap_R2.fastq
+        filename: overlap_R2.fastq
+        filetype: fastq
+        filesize: 0
+        url: fastqs/overlap_R2.fastq
+        urltype: local
+        md5: 8fabc1f633075e20ddb6185d5030dfff
+library_spec:
+  - region_id: rna
+    region_type:
+      - RGN:unknown:unclassified
+    name: RNA
+    sequence_type: joined
+    sequence: AAAAXXXXXXTTTT
+    min_len: 14
+    max_len: 14
+    onlist: null
+    regions:
+      - region_id: primer_left
+        region_type:
+          - RGN:technical:primer
+        name: Left primer
+        sequence_type: fixed
+        sequence: AAAA
+        min_len: 4
+        max_len: 4
+        onlist: null
+        regions: []
+      - region_id: shared_umi
+        region_type:
+          - RGN:partition:molecule
+        name: Shared UMI
+        sequence_type: random
+        sequence: XXX
+        min_len: 3
+        max_len: 3
+        onlist: null
+        regions: []
+      - region_id: shared_insert
+        region_type:
+          - RGN:unknown:unclassified
+        name: Shared insert
+        sequence_type: random
+        sequence: XXX
+        min_len: 3
+        max_len: 3
+        onlist: null
+        regions: []
+      - region_id: primer_right
+        region_type:
+          - RGN:technical:primer
+        name: Right primer
+        sequence_type: fixed
+        sequence: TTTT
+        min_len: 4
+        max_len: 4
+        onlist: null
+        regions: []

@@ -3,7 +3,8 @@ use crate::report::{
     input_check_result, top_sequences, write_report, AssessmentType, AtomicResult, Report,
     ResultBuilder,
 };
-use crate::scan::{extract_region, run_collector, FastqCollector};
+use crate::scan::{extract_region, run_collector, FastqCollector, FastqRecord};
+use crate::sequence::is_concrete_dna;
 use crate::CommonMetricArgs;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -22,6 +23,8 @@ struct RandomRegionState {
     covered_count: usize,
     short_read_count: usize,
     sequences: HashMap<String, usize>,
+    canonical_sequences: HashMap<String, usize>,
+    ambiguous_sequence_count: usize,
 }
 
 pub(crate) struct RandomCollector {
@@ -45,9 +48,7 @@ pub fn run(args: &RandomArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&loaded.input_check, &loaded.inputs));
+    report.results.push(input_check_result(&loaded.input_check));
     report
         .results
         .extend(collect_results(&loaded, args.common.n_reads)?);
@@ -80,12 +81,24 @@ impl RandomCollector {
 impl FastqCollector for RandomCollector {
     type Output = Vec<AtomicResult>;
 
-    fn observe(&mut self, sequence: &str, _len: usize) -> Result<()> {
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        let sequence = record.sequence.to_ascii_uppercase();
         for (idx, region) in self.regions.iter().enumerate() {
-            match extract_region(sequence, region) {
+            match extract_region(&sequence, region) {
                 Some(observed) => {
                     self.state[idx].covered_count += 1;
-                    *self.state[idx].sequences.entry(observed).or_insert(0) += 1;
+                    *self.state[idx]
+                        .sequences
+                        .entry(observed.clone())
+                        .or_insert(0) += 1;
+                    if is_concrete_dna(&observed) {
+                        *self.state[idx]
+                            .canonical_sequences
+                            .entry(observed)
+                            .or_insert(0) += 1;
+                    } else {
+                        self.state[idx].ambiguous_sequence_count += 1;
+                    }
                 }
                 None => {
                     self.state[idx].short_read_count += 1;
@@ -119,12 +132,18 @@ fn build_random_result(
 ) -> crate::report::AtomicResult {
     let region_len = usize::try_from(region.stop - region.start).unwrap_or_default();
     let max_entropy_bits = region_len as f64 * DNA_BITS_PER_BASE;
-    let sequence_entropy_bits = sequence_entropy_bits(&state.sequences);
-    let sequence_entropy_fraction = if max_entropy_bits == 0.0 {
-        0.0
-    } else {
-        sequence_entropy_bits / max_entropy_bits
-    };
+    let canonical_sequence_count = state.canonical_sequences.values().copied().sum::<usize>();
+    let sequence_entropy_bits =
+        (canonical_sequence_count > 0).then(|| sequence_entropy_bits(&state.canonical_sequences));
+    let max_observable_entropy_bits =
+        maximum_observable_entropy_bits(region_len, canonical_sequence_count);
+    let sequence_entropy_fraction = sequence_entropy_bits
+        .zip(max_observable_entropy_bits)
+        .and_then(|(entropy, maximum)| (maximum > 0.0).then(|| entropy / maximum));
+    let unique_sequence_fraction =
+        crate::report::fraction_or_none(state.sequences.len(), state.covered_count);
+    let ambiguous_sequence_fraction =
+        crate::report::fraction_or_none(state.ambiguous_sequence_count, state.covered_count);
 
     let mut result = ResultBuilder::new(
         "random",
@@ -164,7 +183,7 @@ fn build_random_result(
     let covered_fraction_id = result.observed_scalar(
         "covered_fraction",
         "Fraction of sampled reads that fully cover the expected region coordinates.",
-        crate::report::fraction(state.covered_count, sampled_count),
+        crate::report::fraction_or_none(state.covered_count, sampled_count),
         Some("fraction"),
     );
     let short_id = result.observed_scalar(
@@ -179,15 +198,45 @@ fn build_random_result(
         state.sequences.len(),
         Some("count"),
     );
+    let unique_fraction_id = result.observed_scalar(
+        "unique_sequence_fraction",
+        "Fraction of covered reads with a distinct extracted sequence.",
+        unique_sequence_fraction,
+        Some("fraction"),
+    );
+    let canonical_count_id = result.observed_scalar(
+        "canonical_sequence_count",
+        "Number of covered sequences containing only A, C, G, and T and used for entropy.",
+        canonical_sequence_count,
+        Some("count"),
+    );
+    let ambiguous_count_id = result.observed_scalar(
+        "ambiguous_sequence_count",
+        "Number of covered sequences containing at least one non-ACGT base and excluded from entropy.",
+        state.ambiguous_sequence_count,
+        Some("count"),
+    );
+    let ambiguous_fraction_id = result.observed_scalar(
+        "ambiguous_sequence_fraction",
+        "Fraction of covered sequences containing at least one non-ACGT base.",
+        ambiguous_sequence_fraction,
+        Some("fraction"),
+    );
+    let max_observable_entropy_id = result.observed_scalar(
+        "max_observable_entropy_bits",
+        "Maximum Shannon entropy observable with this number of canonical sequences, capped by the region length.",
+        max_observable_entropy_bits,
+        Some("bits"),
+    );
     let entropy_id = result.observed_scalar(
         "sequence_entropy_bits",
-        "Observed Shannon entropy of the exact extracted sequence distribution.",
+        "Observed Shannon entropy of the canonical ACGT sequence distribution.",
         sequence_entropy_bits,
         Some("bits"),
     );
     let entropy_fraction_id = result.observed_scalar(
         "sequence_entropy_fraction",
-        "Observed Shannon entropy divided by the theoretical maximum for this region length.",
+        "Observed Shannon entropy divided by the maximum observable with this number of canonical sequences.",
         sequence_entropy_fraction,
         Some("fraction"),
     );
@@ -197,25 +246,65 @@ fn build_random_result(
         top_sequences(&state.sequences, TOP_SEQUENCE_LIMIT),
     );
 
-    result.assessment(
-        AssessmentType::Interpretation,
-        "random_sequence_entropy",
-        format!(
-            "Observed sequence entropy for region '{}' is {:.4} of the theoretical maximum.",
-            region.region.region_id, sequence_entropy_fraction
-        ),
-        vec![region_id, max_entropy_id],
-        vec![
-            sampled_id,
-            covered_id,
-            covered_fraction_id,
-            short_id,
-            unique_id,
-            entropy_id,
-            entropy_fraction_id,
-            top_sequences_id,
-        ],
-    );
+    let observed_ids = vec![
+        sampled_id,
+        covered_id,
+        covered_fraction_id,
+        short_id,
+        unique_id,
+        unique_fraction_id,
+        canonical_count_id,
+        ambiguous_count_id,
+        ambiguous_fraction_id,
+        max_observable_entropy_id,
+        entropy_id,
+        entropy_fraction_id,
+        top_sequences_id,
+    ];
+    if sampled_count == 0 {
+        result.assessment(
+            AssessmentType::Warning,
+            "no_reads_observed",
+            "No FASTQ records were observed; random-region diversity could not be checked.",
+            vec![region_id, max_entropy_id],
+            observed_ids,
+        );
+    } else if state.covered_count == 0 {
+        result.assessment(
+            AssessmentType::Warning,
+            "region_not_covered",
+            "No sampled read covers this random region; sequence diversity could not be checked.",
+            vec![region_id, max_entropy_id],
+            observed_ids,
+        );
+    } else if canonical_sequence_count == 0 {
+        result.assessment(
+            AssessmentType::Warning,
+            "no_canonical_sequences_observed",
+            "No covered sequence contains only A, C, G, and T; random-region entropy could not be computed.",
+            vec![region_id, max_entropy_id],
+            observed_ids,
+        );
+    } else {
+        let entropy_description = sequence_entropy_fraction.map_or_else(
+            || "undefined with fewer than two canonical observations".to_string(),
+            |value| format!("{value:.4} of the finite-sample maximum"),
+        );
+        result.assessment(
+            AssessmentType::Interpretation,
+            "random_sequence_diversity",
+            format!(
+                "Region '{}' has {} distinct sequences among {} covered reads, including {} canonical sequences used for entropy; its entropy is {}.",
+                region.region.region_id,
+                state.sequences.len(),
+                state.covered_count,
+                canonical_sequence_count,
+                entropy_description
+            ),
+            vec![region_id, max_entropy_id],
+            observed_ids,
+        );
+    }
 
     result.build()
 }
@@ -242,6 +331,35 @@ fn sequence_entropy_bits(sequences: &HashMap<String, usize>) -> f64 {
         .sum()
 }
 
+fn maximum_observable_entropy_bits(region_len: usize, covered_count: usize) -> Option<f64> {
+    if covered_count == 0 {
+        return None;
+    }
+
+    let sequence_space = u32::try_from(region_len)
+        .ok()
+        .and_then(|length| 4usize.checked_pow(length))
+        .unwrap_or(usize::MAX);
+    let observable_sequences = sequence_space.min(covered_count);
+    let smaller_count = covered_count / observable_sequences;
+    let larger_sequence_count = covered_count % observable_sequences;
+    let smaller_sequence_count = observable_sequences - larger_sequence_count;
+
+    Some(
+        entropy_term(smaller_count, covered_count, smaller_sequence_count)
+            + entropy_term(smaller_count + 1, covered_count, larger_sequence_count),
+    )
+}
+
+fn entropy_term(count: usize, total: usize, category_count: usize) -> f64 {
+    if count == 0 || category_count == 0 {
+        return 0.0;
+    }
+
+    let probability = count as f64 / total as f64;
+    -(category_count as f64 * probability * probability.log2())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +379,18 @@ mod tests {
     fn test_sequence_entropy_bits_is_zero_for_empty_distribution() {
         let entropy = sequence_entropy_bits(&HashMap::new());
         assert_eq!(entropy, 0.0);
+    }
+
+    #[test]
+    fn test_maximum_observable_entropy_accounts_for_sample_size() {
+        assert_eq!(
+            maximum_observable_entropy_bits(16, 10_000),
+            Some(10_000_f64.log2())
+        );
+        assert_eq!(maximum_observable_entropy_bits(2, 10_000), Some(4.0));
+        assert_eq!(maximum_observable_entropy_bits(16, 0), None);
+
+        let five_reads_one_base = maximum_observable_entropy_bits(1, 5).unwrap();
+        assert!((five_reads_one_base - 1.9219280948873623).abs() < 1e-12);
     }
 }

@@ -1,0 +1,77 @@
+seqspec_version: 0.5.0
+assay_id: negative-partial-onlist
+name: Negative Partial Onlist Fixture
+doi: https://doi.org/10.0000/negative-partial-onlist
+date: 1 September 2026
+description: Fixture for a negative read that ends inside an onlist region
+modalities:
+  - rna
+lib_struct: ""
+sequence_protocol: Custom
+sequence_kit: Custom
+library_protocol: Custom
+library_kit: Custom
+sequence_spec:
+  - read_id: neg_R2
+    name: Negative Partial Read
+    modality: rna
+    primer_id: primer
+    min_len: 3
+    max_len: 3
+    strand: neg
+    files:
+      - file_id: neg.fastq
+        filename: neg.fastq
+        filetype: fastq
+        filesize: 48
+        url: fastqs/neg.fastq
+        urltype: local
+        md5: 4033588babe17a8830717607fe0b3801
+library_spec:
+  - region_id: rna
+    region_type:
+      - RGN:unknown:unclassified
+    name: Negative RNA
+    sequence_type: joined
+    sequence: NNNNCCAAAA
+    min_len: 10
+    max_len: 10
+    onlist: null
+    regions:
+      - region_id: barcode
+        region_type:
+          - RGN:partition:cell
+        name: Barcode
+        sequence_type: onlist
+        sequence: NNNN
+        min_len: 4
+        max_len: 4
+        onlist:
+          file_id: barcodes.txt
+          filename: barcodes.txt
+          filetype: txt
+          filesize: 10
+          url: onlists/barcodes.txt
+          urltype: local
+          md5: 19d705915e27066a9e8251d4ea5913d6
+        regions: []
+      - region_id: spacer
+        region_type:
+          - RGN:technical:spacer
+        name: Spacer
+        sequence_type: fixed
+        sequence: CC
+        min_len: 2
+        max_len: 2
+        onlist: null
+        regions: []
+      - region_id: primer
+        region_type:
+          - RGN:technical:primer
+        name: Primer
+        sequence_type: fixed
+        sequence: AAAA
+        min_len: 4
+        max_len: 4
+        onlist: null
+        regions: []

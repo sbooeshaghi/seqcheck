@@ -42,9 +42,7 @@ pub fn run(args: &HistArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&input_check, &inputs));
+    report.results.push(input_check_result(&input_check));
 
     for input in inputs {
         let regions = filter_regions_by_id(&input, &args.region_id)?;
@@ -55,8 +53,8 @@ pub fn run(args: &HistArgs) -> Result<()> {
             &input,
             args.common.n_reads,
             HistState::default(),
-            |state, _, sequence, _| {
-                match extract_region(sequence, &target) {
+            |state, record| {
+                match extract_region(record.sequence, &target) {
                     Some(observed) => {
                         state.covered_count += 1;
                         *state.counts.entry(observed).or_insert(0) += 1;
@@ -108,16 +106,35 @@ pub fn run(args: &HistArgs) -> Result<()> {
             "Exact histogram of extracted sequences for this region.",
             top_sequences(&state.counts, usize::MAX),
         );
-        result.assessment(
-            AssessmentType::Interpretation,
-            "region_histogram_computed",
-            format!(
-                "Computed the exact sequence histogram for region '{}'.",
-                region.region.region_id
-            ),
-            vec![expected_region_id],
-            vec![sampled_id, covered_id, short_id, histogram_id],
-        );
+        let observed_ids = vec![sampled_id, covered_id, short_id, histogram_id];
+        if sampled_count == 0 {
+            result.assessment(
+                AssessmentType::Warning,
+                "no_reads_observed",
+                "No FASTQ records were observed; the region histogram was not computed.",
+                vec![expected_region_id],
+                observed_ids,
+            );
+        } else if state.covered_count == 0 {
+            result.assessment(
+                AssessmentType::Warning,
+                "region_not_covered",
+                "No sampled read covers this region; the region histogram was not computed.",
+                vec![expected_region_id],
+                observed_ids,
+            );
+        } else {
+            result.assessment(
+                AssessmentType::Interpretation,
+                "region_histogram_computed",
+                format!(
+                    "Computed the exact sequence histogram for region '{}'.",
+                    region.region.region_id
+                ),
+                vec![expected_region_id],
+                observed_ids,
+            );
+        }
 
         report.results.push(result.build());
     }

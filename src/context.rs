@@ -1,4 +1,5 @@
 use crate::auth::RemoteAccess;
+use crate::sequence::is_concrete_dna;
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
 use seqspec::assay::Assay;
@@ -56,22 +57,6 @@ pub struct InputCheck {
     pub missing_expected_files: Vec<ExpectedFile>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PrimerClassificationKind {
-    FixedScannable,
-    GhostPrimer,
-    NonScannablePrimer,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct PrimerClassification {
-    pub kind: PrimerClassificationKind,
-    pub scannable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub struct ResolvedInput {
     pub input_source: String,
@@ -81,7 +66,6 @@ pub struct ResolvedInput {
     pub matched_by: String,
     pub coordinates: Vec<RegionCoordinate>,
     pub primer_region: Region,
-    pub primer_classification: PrimerClassification,
     pub spec_base: Option<PathBuf>,
     pub remote_access: RemoteAccess,
 }
@@ -140,10 +124,11 @@ impl ResolvedInput {
 }
 
 pub fn load_spec(spec_source: &str, remote_access: &RemoteAccess) -> Result<Assay> {
-    Ok(normalize_spec_version(load_spec_raw(
-        spec_source,
-        remote_access,
-    )?))
+    let raw_spec = load_spec_raw(spec_source, remote_access)?;
+    let allow_legacy_metadata = raw_spec.seqspec_version.as_deref() != Some("0.5.0");
+    let spec = normalize_spec_version(raw_spec)?;
+    validate_spec_for_seqcheck(&spec, allow_legacy_metadata)?;
+    Ok(spec)
 }
 
 pub fn load_spec_raw(spec_source: &str, remote_access: &RemoteAccess) -> Result<Assay> {
@@ -163,18 +148,54 @@ pub fn load_spec_raw(spec_source: &str, remote_access: &RemoteAccess) -> Result<
     Ok(spec)
 }
 
-fn normalize_spec_version(spec: Assay) -> Assay {
+fn normalize_spec_version(spec: Assay) -> Result<Assay> {
     let version = spec
         .seqspec_version
         .clone()
         .unwrap_or_else(|| "0.0.0".to_string());
 
-    match version.as_str() {
+    let normalized = match version.as_str() {
         "0.0.0" | "0.1.0" | "0.1.1" | "0.2.0" | "0.3.0" | "0.4.0" => {
             seqspec::seqspec_upgrade::seqspec_upgrade(spec, &version)
         }
-        _ => spec,
+        "0.5.0" => spec,
+        _ => bail!(
+            "unsupported seqspec_version '{}'; seqcheck supports seqspec versions through 0.5.0",
+            version
+        ),
+    };
+    Ok(normalized)
+}
+
+fn validate_spec_for_seqcheck(spec: &Assay, allow_legacy_metadata: bool) -> Result<()> {
+    const LEGACY_METADATA_FIELDS: &[&str] = &[
+        "date",
+        "library_kit",
+        "library_protocol",
+        "md5",
+        "sequence_kit",
+        "sequence_protocol",
+    ];
+
+    let errors = seqspec::seqspec_check::seqspec_check_without_external(spec)
+        .into_iter()
+        .filter(|diagnostic| {
+            !(allow_legacy_metadata
+                && diagnostic.error_type == "check_schema"
+                && LEGACY_METADATA_FIELDS.contains(&diagnostic.error_object.as_str()))
+        })
+        .filter(|diagnostic| diagnostic.severity == "error")
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        return Ok(());
     }
+
+    let details = errors
+        .iter()
+        .map(|diagnostic| format!("{}: {}", diagnostic.error_type, diagnostic.error_message))
+        .collect::<Vec<_>>()
+        .join("; ");
+    bail!("seqspec schema or structural validation failed: {details}")
 }
 
 pub fn load_resolved_inputs(
@@ -267,6 +288,9 @@ pub fn load_onlist(
             region.region_id
         ),
     };
+    if entries.is_empty() {
+        bail!("onlist '{}' contains no sequence entries", source);
+    }
 
     Ok(LoadedOnlist { source, entries })
 }
@@ -291,7 +315,6 @@ fn resolve_input(
     let basename = input_source_basename(input_source)?;
     let candidate = resolve_candidate(spec, modality, &basename)?;
     let primer_region = resolve_primer_region(spec, modality, &candidate.read)?;
-    let primer_classification = classify_primer_region(&primer_region);
     let (_, regions) =
         seqspec::utils::map_read_id_to_regions(spec, modality, &candidate.read.read_id)
             .map_err(|err| anyhow!("failed to map read '{}': {}", candidate.read.read_id, err))?;
@@ -309,7 +332,6 @@ fn resolve_input(
         matched_by: candidate.matched_by.to_string(),
         coordinates,
         primer_region,
-        primer_classification,
         spec_base: spec_base.map(Path::to_path_buf),
         remote_access: remote_access.clone(),
     })
@@ -591,56 +613,6 @@ fn resolve_primer_region(spec: &Assay, modality: &str, read: &Read) -> Result<Re
         })
 }
 
-fn classify_primer_region(region: &Region) -> PrimerClassification {
-    let primer_len = usize::try_from(region.max_len.max(0)).unwrap_or_default();
-    if primer_len == 0 {
-        return PrimerClassification {
-            kind: PrimerClassificationKind::GhostPrimer,
-            scannable: false,
-            reason: Some("zero-length primer anchor".to_string()),
-        };
-    }
-
-    if region.sequence_type != "fixed" {
-        return PrimerClassification {
-            kind: PrimerClassificationKind::NonScannablePrimer,
-            scannable: false,
-            reason: Some(format!(
-                "sequence_type '{}' is not fixed",
-                region.sequence_type
-            )),
-        };
-    }
-
-    if region.sequence.is_empty() {
-        return PrimerClassification {
-            kind: PrimerClassificationKind::NonScannablePrimer,
-            scannable: false,
-            reason: Some("fixed primer sequence is empty".to_string()),
-        };
-    }
-
-    if !sequence_is_concrete_dna(&region.sequence) {
-        return PrimerClassification {
-            kind: PrimerClassificationKind::NonScannablePrimer,
-            scannable: false,
-            reason: Some("fixed primer sequence contains non-ACGT characters".to_string()),
-        };
-    }
-
-    PrimerClassification {
-        kind: PrimerClassificationKind::FixedScannable,
-        scannable: true,
-        reason: None,
-    }
-}
-
-fn sequence_is_concrete_dna(sequence: &str) -> bool {
-    sequence
-        .chars()
-        .all(|base| matches!(base.to_ascii_uppercase(), 'A' | 'C' | 'G' | 'T'))
-}
-
 fn normalize_onlist_reader<R>(reader: R) -> Result<HashSet<String>>
 where
     R: IoRead,
@@ -652,7 +624,7 @@ where
             .next()
             .unwrap_or_default()
             .trim()
-            .to_string();
+            .to_ascii_uppercase();
         if !token.is_empty() {
             entries.insert(token);
         }
@@ -751,7 +723,7 @@ fn try_parse_delimited_onlist(region: &Region, text: &str) -> Result<Option<Hash
         for idx in &selected_columns {
             if let Some(value) = row.get(*idx) {
                 if field_matches_region(value, region) {
-                    entries.insert(value.clone());
+                    entries.insert(value.to_ascii_uppercase());
                 }
             }
         }
@@ -769,7 +741,7 @@ fn normalize_cell(value: &str) -> String {
 }
 
 fn field_matches_region(value: &str, region: &Region) -> bool {
-    if value.is_empty() || !sequence_is_concrete_dna(value) {
+    if !is_concrete_dna(value) {
         return false;
     }
     let len = value.len();
@@ -925,7 +897,7 @@ fn read_remote_onlist_entries(
     remote_access.with_reader(url, |mut reader| {
         let mut data = Vec::new();
         reader.read_to_end(&mut data)?;
-        let text = if url.ends_with(".gz") {
+        let text = if source_is_gzip(url) {
             let mut decoder = GzDecoder::new(&data[..]);
             let mut text = String::new();
             decoder.read_to_string(&mut text)?;
@@ -935,6 +907,14 @@ fn read_remote_onlist_entries(
         };
         normalize_onlist_text(region, &text)
     })
+}
+
+fn source_is_gzip(source: &str) -> bool {
+    source
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(source)
+        .ends_with(".gz")
 }
 
 #[cfg(test)]
@@ -989,8 +969,8 @@ mod tests {
             "RNA Read 1".to_string(),
             "rna".to_string(),
             "primer".to_string(),
-            8,
-            8,
+            6,
+            6,
             "pos".to_string(),
             vec![sample_file(
                 "R1.fastq.gz",
@@ -1178,6 +1158,44 @@ mod tests {
     }
 
     #[test]
+    fn test_load_onlist_rejects_empty_resource() {
+        let root = std::env::temp_dir().join(format!(
+            "seqcheck-empty-onlist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("empty.txt"), b"").unwrap();
+        let region = Region::new(
+            "barcode".to_string(),
+            "barcode".to_string(),
+            "Barcode".to_string(),
+            "onlist".to_string(),
+            "NNNN".to_string(),
+            4,
+            4,
+            Some(Onlist::new(
+                "empty.txt".to_string(),
+                "empty.txt".to_string(),
+                "txt".to_string(),
+                0,
+                "empty.txt".to_string(),
+                "local".to_string(),
+                String::new(),
+            )),
+            vec![],
+        );
+
+        let error = load_onlist(Some(&root), &region, &RemoteAccess::anonymous()).unwrap_err();
+
+        assert!(error.to_string().contains("contains no sequence entries"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn test_load_spec_upgrades_0_3_0_to_current_version() {
         let mut assay = sample_assay();
         assay.seqspec_version = Some("0.3.0".to_string());
@@ -1202,12 +1220,62 @@ mod tests {
 
     #[test]
     fn test_normalize_spec_upgrades_0_4_0_region_types() {
-        let loaded = normalize_spec_version(sample_assay());
+        let loaded = normalize_spec_version(sample_assay()).unwrap();
 
         assert_eq!(loaded.seqspec_version.as_deref(), Some("0.5.0"));
         assert!(primer_region(&loaded, "barcode")
             .region_type
             .has_term("RGN:partition:cell"));
+    }
+
+    #[test]
+    fn test_normalize_spec_rejects_unknown_future_version() {
+        let mut assay = sample_assay();
+        assay.seqspec_version = Some("9.0.0".to_string());
+
+        let error = normalize_spec_version(assay).unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("unsupported seqspec_version '9.0.0'"));
+    }
+
+    #[test]
+    fn test_validate_spec_rejects_invalid_read_geometry() {
+        let mut assay = normalize_spec_version(sample_assay()).unwrap();
+        assay.sequence_spec[0].max_len = 100;
+
+        let error = validate_spec_for_seqcheck(&assay, true).unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("check_read_length_against_library"));
+    }
+
+    #[test]
+    fn test_validate_spec_checks_native_current_schema() {
+        let mut assay = load_spec_raw(
+            "tests/fixtures/overlap/spec.yaml",
+            &RemoteAccess::anonymous(),
+        )
+        .unwrap();
+        assay.sequence_spec[0].strand = "sideways".to_string();
+
+        let error = validate_spec_for_seqcheck(&assay, false).unwrap_err();
+
+        assert!(error.to_string().contains("check_schema"));
+        assert!(error.to_string().contains("sideways"));
+    }
+
+    #[test]
+    fn test_validate_spec_checks_operational_fields_after_legacy_upgrade() {
+        let mut assay = normalize_spec_version(sample_assay()).unwrap();
+        assay.sequence_spec[0].strand = "sideways".to_string();
+
+        let error = validate_spec_for_seqcheck(&assay, true).unwrap_err();
+
+        assert!(error.to_string().contains("check_schema"));
+        assert!(error.to_string().contains("sideways"));
     }
 
     #[test]
@@ -1221,6 +1289,19 @@ mod tests {
         assert!(observed.contains("AAAA"));
         assert!(observed.contains("CCCC"));
         assert_eq!(observed.len(), 2);
+    }
+
+    #[test]
+    fn test_gzip_source_detection_ignores_query_and_fragment() {
+        assert!(source_is_gzip(
+            "https://example.org/barcodes.txt.gz?token=abc"
+        ));
+        assert!(source_is_gzip(
+            "https://example.org/barcodes.txt.gz#download"
+        ));
+        assert!(!source_is_gzip(
+            "https://example.org/barcodes.txt?name=list.gz"
+        ));
     }
 
     #[test]
@@ -1383,7 +1464,7 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
 
         let spec_bytes = sample_assay().to_bytes().unwrap();
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(b"@r1\nAAAACCCC\n+\nFFFFFFFF\n").unwrap();
+        encoder.write_all(b"@r1\nCCCCTT\n+\nFFFFFF\n").unwrap();
         let fastq_bytes = encoder.finish().unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1420,73 +1501,10 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
         assert_eq!(loaded.inputs.len(), 1);
         assert_eq!(loaded.inputs[0].input_source, fastq_url);
         assert!(loaded.inputs[0].spec_base.is_none());
-        let sampled =
-            crate::scan::scan_fastq_records(&loaded.inputs[0], 1, |_, _, _| Ok(())).unwrap();
+        let sampled = crate::scan::scan_fastq_records(&loaded.inputs[0], 1, |_| Ok(())).unwrap();
         assert_eq!(sampled, 1);
 
         server.join().unwrap();
-    }
-
-    #[test]
-    fn test_classify_primer_region_fixed_scannable() {
-        let classification = classify_primer_region(&primer_region(&sample_assay(), "primer"));
-        assert_eq!(
-            classification.kind,
-            PrimerClassificationKind::FixedScannable
-        );
-        assert!(classification.scannable);
-        assert!(classification.reason.is_none());
-    }
-
-    #[test]
-    fn test_classify_primer_region_ghost_primer() {
-        let region = Region::new(
-            "ghost".to_string(),
-            "truseq_read1".to_string(),
-            "Ghost Primer".to_string(),
-            "fixed".to_string(),
-            String::new(),
-            0,
-            0,
-            None,
-            vec![],
-        );
-
-        let classification = classify_primer_region(&region);
-
-        assert_eq!(classification.kind, PrimerClassificationKind::GhostPrimer);
-        assert!(!classification.scannable);
-        assert_eq!(
-            classification.reason.as_deref(),
-            Some("zero-length primer anchor")
-        );
-    }
-
-    #[test]
-    fn test_classify_primer_region_non_scannable() {
-        let region = Region::new(
-            "bad_primer".to_string(),
-            "barcode".to_string(),
-            "Bad Primer".to_string(),
-            "random".to_string(),
-            "XX".to_string(),
-            2,
-            2,
-            None,
-            vec![],
-        );
-
-        let classification = classify_primer_region(&region);
-
-        assert_eq!(
-            classification.kind,
-            PrimerClassificationKind::NonScannablePrimer
-        );
-        assert!(!classification.scannable);
-        assert_eq!(
-            classification.reason.as_deref(),
-            Some("sequence_type 'random' is not fixed")
-        );
     }
 
     #[test]
@@ -1507,7 +1525,6 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
             matched_by: "read_id".to_string(),
             coordinates,
             primer_region: primer_region(&assay, "primer"),
-            primer_classification: classify_primer_region(&primer_region(&assay, "primer")),
             spec_base: Some(spec_base),
             remote_access: RemoteAccess::anonymous(),
         };

@@ -520,34 +520,34 @@ mod tests {
             },
             results: vec![
                 AtomicResult {
-                    check: "onlist".to_string(),
+                    check: "synthetic_error".to_string(),
                     files: vec!["synthetic_R1.fastq".to_string()],
                     reads: vec!["synthetic_R1".to_string()],
                     regions: vec!["barcode".to_string()],
                     expected: vec![MetricItem {
                         id: "e1".to_string(),
-                        name: "onlist_source".to_string(),
-                        description: "Whitelist source".to_string(),
+                        name: "expected_value".to_string(),
+                        description: "Expected test value".to_string(),
                         data: MetricData {
                             kind: MetricDataKind::Scalar,
-                            value: json!("tests/fixtures/synthetic/onlists/synthetic_barcodes.txt"),
+                            value: json!("expected"),
                             unit: None,
                         },
                     }],
                     observed: vec![MetricItem {
                         id: "o1".to_string(),
-                        name: "fetch_load_status".to_string(),
-                        description: "Load status".to_string(),
+                        name: "observed_value".to_string(),
+                        description: "Observed test value".to_string(),
                         data: MetricData {
                             kind: MetricDataKind::Scalar,
-                            value: json!("ok"),
+                            value: json!("observed"),
                             unit: None,
                         },
                     }],
                     assessment: vec![Assessment {
                         assessment_type: AssessmentType::Error,
-                        code: "missing_onlist_resource".to_string(),
-                        description: "The whitelist source could not be loaded.".to_string(),
+                        code: "synthetic_error".to_string(),
+                        description: "Synthetic error used to test report rendering.".to_string(),
                         expected_ids: vec!["e1".to_string()],
                         observed_ids: vec!["o1".to_string()],
                     }],

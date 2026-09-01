@@ -1,0 +1,67 @@
+seqspec_version: 0.5.0
+assay_id: partial-onlist
+name: Partial Onlist Region Fixture
+doi: https://doi.org/10.0000/partial-onlist
+date: 1 September 2026
+description: Fixture for a read that ends inside an onlist region
+modalities:
+  - rna
+lib_struct: ""
+sequence_protocol: Custom
+sequence_kit: Custom
+library_protocol: Custom
+library_kit: Custom
+sequence_spec:
+  - read_id: partial_R1
+    name: Partial Read
+    modality: rna
+    primer_id: primer
+    min_len: 1
+    max_len: 1
+    strand: pos
+    files:
+      - file_id: partial.fastq
+        filename: partial.fastq
+        filetype: fastq
+        filesize: 0
+        url: fastqs/partial.fastq
+        urltype: local
+        md5: 250f1c01299f18c2d68bcee6da365288
+library_spec:
+  - region_id: rna
+    region_type:
+      - RGN:unknown:unclassified
+    name: Partial RNA
+    sequence_type: joined
+    sequence: AAAANN
+    min_len: 6
+    max_len: 6
+    onlist: null
+    regions:
+      - region_id: primer
+        region_type:
+          - RGN:technical:primer
+        name: Primer
+        sequence_type: fixed
+        sequence: AAAA
+        min_len: 4
+        max_len: 4
+        onlist: null
+        regions: []
+      - region_id: barcode
+        region_type:
+          - RGN:partition:cell
+        name: Barcode
+        sequence_type: onlist
+        sequence: NN
+        min_len: 2
+        max_len: 2
+        onlist:
+          file_id: barcodes.txt
+          filename: barcodes.txt
+          filetype: txt
+          filesize: 0
+          url: onlists/barcodes.txt
+          urltype: local
+          md5: 1732dddd63065b4072d25dd5fd7b8cbb
+        regions: []

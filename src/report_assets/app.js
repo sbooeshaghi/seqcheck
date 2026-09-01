@@ -16,6 +16,10 @@
   let filterText = "";
   let filterSev = null;
 
+  function severityRank(severity) {
+    return SEV[severity] ?? 3;
+  }
+
   function esc(value) {
     if (value == null || value === "") {
       return '<span class="val-null">\u2014</span>';
@@ -48,7 +52,7 @@
     let worst = "pass";
     for (const assessment of assessments || []) {
       const candidate = assessment.type || "pass";
-      if ((SEV[candidate] || 3) < (SEV[worst] || 3)) {
+      if (severityRank(candidate) < severityRank(worst)) {
         worst = candidate;
       }
     }
@@ -65,7 +69,7 @@
     );
     if (assessments.length) {
       assessments.sort(
-        (left, right) => (SEV[left.type] || 3) - (SEV[right.type] || 3),
+        (left, right) => severityRank(left.type) - severityRank(right.type),
       );
       return assessments[0].description;
     }
@@ -812,8 +816,8 @@
       .map((result, index) => ({ result, index }))
       .sort((left, right) => {
         const severityDiff =
-          (SEV[worstSev(left.result.assessment || [])] || 3) -
-          (SEV[worstSev(right.result.assessment || [])] || 3);
+          severityRank(worstSev(left.result.assessment || [])) -
+          severityRank(worstSev(right.result.assessment || []));
         if (severityDiff !== 0) {
           return severityDiff;
         }
@@ -913,7 +917,7 @@
         html += '<div class="detail-section"><div class="detail-label">Assessments</div>';
         result.assessment
           .slice()
-          .sort((left, right) => (SEV[left.type] || 3) - (SEV[right.type] || 3))
+          .sort((left, right) => severityRank(left.type) - severityRank(right.type))
           .forEach((assessment) => {
             html += `<div style="margin-bottom:3px"><span class="ri-badge ${assessment.type}" style="font-size:9px;padding:1px 6px;width:auto;display:inline-block">${sevLabel(assessment.type)}</span> <span style="font-family:var(--mono);font-size:11px;color:var(--text-3)">${esc(
               assessment.code,

@@ -1,12 +1,14 @@
-use crate::commands::coverage::{self, CoverageCollector};
+use crate::commands::coverage::CoverageCollector;
 use crate::commands::fixed::FixedCollector;
 use crate::commands::length::LengthCollector;
 use crate::commands::onlist::OnlistCollector;
+use crate::commands::overlap::{self, OverlapPolicy, OverlapPolicyArgs};
 use crate::commands::primer::PrimerCollector;
+use crate::commands::quality::{QualityCollector, QualityPolicy, QualityPolicyArgs};
 use crate::commands::random::RandomCollector;
 use crate::context::load_resolved_inputs;
 use crate::report::{input_check_result, write_report, AtomicResult, Report};
-use crate::scan::{run_collector, FastqCollector};
+use crate::scan::{run_collector, FastqCollector, FastqRecord};
 use crate::CommonMetricArgs;
 use anyhow::Result;
 
@@ -14,23 +16,33 @@ use anyhow::Result;
 pub struct CheckArgs {
     #[command(flatten)]
     pub common: CommonMetricArgs,
+
+    #[command(flatten)]
+    pub quality: QualityPolicyArgs,
+
+    #[command(flatten)]
+    pub overlap: OverlapPolicyArgs,
 }
 
 struct CheckCollectorBundle {
     length: LengthCollector,
     coverage: CoverageCollector,
-    primer: PrimerCollector,
+    quality: QualityCollector,
+    primer: Option<PrimerCollector>,
     fixed: FixedCollector,
     onlist: OnlistCollector,
     random: RandomCollector,
 }
 
-struct CheckCollectorOutput {
-    results: Vec<AtomicResult>,
-    coverage_summary: coverage::CoverageFileSummary,
-}
-
 pub fn run(args: &CheckArgs) -> Result<()> {
+    let quality_policy = QualityPolicy::new(
+        args.quality.minimum_phred,
+        args.quality.maximum_low_quality_fraction,
+    )?;
+    let overlap_policy = OverlapPolicy::new(
+        args.overlap.maximum_overlap_mismatch_fraction,
+        args.overlap.minimum_overlap_comparable_fraction,
+    )?;
     let loaded = load_resolved_inputs(
         &args.common.spec,
         &args.common.modality,
@@ -45,25 +57,21 @@ pub fn run(args: &CheckArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&loaded.input_check, &loaded.inputs));
-
-    let mut coverage_summaries = Vec::new();
+    report.results.push(input_check_result(&loaded.input_check));
 
     for input in &loaded.inputs {
-        let output = run_collector(
+        report.results.extend(run_collector(
             input,
             args.common.n_reads,
-            CheckCollectorBundle::new(input, &loaded.remote_access)?,
-        )?;
-        report.results.extend(output.results);
-        coverage_summaries.push(output.coverage_summary);
+            CheckCollectorBundle::new(input, &loaded.remote_access, quality_policy)?,
+        )?);
     }
-
-    report
-        .results
-        .extend(coverage::build_overlap_results(&coverage_summaries));
+    report.results.extend(overlap::collect_results(
+        &loaded,
+        &args.common.modality,
+        args.common.n_reads,
+        overlap_policy,
+    )?);
 
     write_report(&args.common.output, args.common.format, &report)
 }
@@ -72,12 +80,14 @@ impl CheckCollectorBundle {
     fn new(
         input: &crate::context::ResolvedInput,
         remote_access: &crate::auth::RemoteAccess,
+        quality_policy: QualityPolicy,
     ) -> Result<Self> {
         Ok(Self {
             length: LengthCollector::new(input),
             coverage: CoverageCollector::new(input),
+            quality: QualityCollector::new(input, quality_policy),
             primer: PrimerCollector::new(input),
-            fixed: FixedCollector::new(input),
+            fixed: FixedCollector::new(input)?,
             onlist: OnlistCollector::new(input, remote_access)?,
             random: RandomCollector::new(input),
         })
@@ -85,33 +95,32 @@ impl CheckCollectorBundle {
 }
 
 impl FastqCollector for CheckCollectorBundle {
-    type Output = CheckCollectorOutput;
+    type Output = Vec<AtomicResult>;
 
-    fn observe(&mut self, sequence: &str, len: usize) -> Result<()> {
-        self.length.observe(sequence, len)?;
-        self.coverage.observe(sequence, len)?;
-        self.primer.observe(sequence, len)?;
-        self.fixed.observe(sequence, len)?;
-        self.onlist.observe(sequence, len)?;
-        self.random.observe(sequence, len)?;
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        self.length.observe(record)?;
+        self.coverage.observe(record)?;
+        self.quality.observe(record)?;
+        if let Some(primer) = self.primer.as_mut() {
+            primer.observe(record)?;
+        }
+        self.fixed.observe(record)?;
+        self.onlist.observe(record)?;
+        self.random.observe(record)?;
         Ok(())
     }
 
-    fn finish(self, sampled_count: usize) -> CheckCollectorOutput {
+    fn finish(self, sampled_count: usize) -> Vec<AtomicResult> {
         let mut results = Vec::new();
         results.push(self.length.finish(sampled_count));
-
-        let coverage_output = self.coverage.finish(sampled_count);
-        results.extend(coverage_output.results);
-
-        results.push(self.primer.finish(sampled_count));
+        results.extend(self.coverage.finish(sampled_count));
+        results.extend(self.quality.finish(sampled_count));
+        if let Some(primer) = self.primer {
+            results.push(primer.finish(sampled_count));
+        }
         results.extend(self.fixed.finish(sampled_count));
         results.extend(self.onlist.finish(sampled_count));
         results.extend(self.random.finish(sampled_count));
-
-        CheckCollectorOutput {
-            results,
-            coverage_summary: coverage_output.summary,
-        }
+        results
     }
 }

@@ -45,9 +45,7 @@ pub fn run(args: &CutArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&input_check, &inputs));
+    report.results.push(input_check_result(&input_check));
 
     for input in inputs {
         let regions = filter_regions_by_id(&input, &args.region_id)?;
@@ -58,12 +56,12 @@ pub fn run(args: &CutArgs) -> Result<()> {
             &input,
             args.common.n_reads,
             CutState::default(),
-            |state, read_index, sequence, _| {
-                match extract_region(sequence, &target) {
+            |state, record| {
+                match extract_region(record.sequence, &target) {
                     Some(observed) => {
                         state.covered_count += 1;
                         state.sequences.push(CutSample {
-                            read_index,
+                            read_index: record.index,
                             sequence: observed,
                         });
                     }
@@ -114,16 +112,35 @@ pub fn run(args: &CutArgs) -> Result<()> {
             "Exact extracted sequences for covered reads.",
             state.sequences,
         );
-        result.assessment(
-            AssessmentType::Interpretation,
-            "region_sequences_extracted",
-            format!(
-                "Extracted exact sequences for region '{}'.",
-                region.region.region_id
-            ),
-            vec![expected_region_id],
-            vec![sampled_id, covered_id, short_id, sequences_id],
-        );
+        let observed_ids = vec![sampled_id, covered_id, short_id, sequences_id];
+        if sampled_count == 0 {
+            result.assessment(
+                AssessmentType::Warning,
+                "no_reads_observed",
+                "No FASTQ records were observed; no region sequences were extracted.",
+                vec![expected_region_id],
+                observed_ids,
+            );
+        } else if state.covered_count == 0 {
+            result.assessment(
+                AssessmentType::Warning,
+                "region_not_covered",
+                "No sampled read covers this region; no region sequences were extracted.",
+                vec![expected_region_id],
+                observed_ids,
+            );
+        } else {
+            result.assessment(
+                AssessmentType::Interpretation,
+                "region_sequences_extracted",
+                format!(
+                    "Extracted exact sequences for region '{}'.",
+                    region.region.region_id
+                ),
+                vec![expected_region_id],
+                observed_ids,
+            );
+        }
 
         report.results.push(result.build());
     }

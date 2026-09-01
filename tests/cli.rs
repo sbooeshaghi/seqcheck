@@ -5,7 +5,10 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn manifest_dir() -> &'static str {
     env!("CARGO_MANIFEST_DIR")
@@ -87,11 +90,13 @@ fn temp_path(extension: &str) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let counter = TEMP_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir()
         .join(format!(
-            "seqcheck-cli-{}-{}.{}",
+            "seqcheck-cli-{}-{}-{}.{}",
             std::process::id(),
             nanos,
+            counter,
             extension
         ))
         .display()
@@ -168,12 +173,145 @@ fn test_check_json_aggregates_core_checks() {
     assert!(checks.contains(&"input_check"));
     assert!(checks.contains(&"length"));
     assert!(checks.contains(&"coverage"));
+    assert!(checks.contains(&"quality"));
+    assert!(checks.contains(&"overlap"));
     assert!(checks.contains(&"primer"));
     assert!(checks.contains(&"fixed"));
     assert!(checks.contains(&"onlist"));
     assert!(checks.contains(&"random"));
     assert!(!checks.contains(&"cut"));
     assert!(!checks.contains(&"hist"));
+}
+
+#[test]
+fn test_sequence_checks_accept_lowercase_fastq_bases() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let fastq = root.join("synthetic_R1.fastq");
+    let source = fs::read_to_string("tests/fixtures/synthetic/fastqs/synthetic_R1.fastq")
+        .unwrap()
+        .to_ascii_lowercase();
+    fs::write(&fastq, source).unwrap();
+
+    let parsed = parse_json(&[
+        "check",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        fastq.to_str().unwrap(),
+    ]);
+
+    let linker = find_result(&parsed, |result| {
+        result["check"] == "fixed" && result["regions"] == serde_json::json!(["linker"])
+    });
+    let barcode = find_result(&parsed, |result| {
+        result["check"] == "onlist" && result["regions"] == serde_json::json!(["barcode"])
+    });
+    let primer = find_result(&parsed, |result| result["check"] == "primer");
+
+    assert_eq!(metric_value(linker, "observed", "exact_match_count"), 3);
+    assert_eq!(metric_value(barcode, "observed", "exact_onlist_count"), 3);
+    assert_eq!(metric_value(primer, "observed", "absent_count"), 5);
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_check_json_does_not_pass_without_reads() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let fastq = root.join("synthetic_R1.fastq");
+    fs::write(&fastq, b"").unwrap();
+
+    let parsed = parse_json(&[
+        "check",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        fastq.to_str().unwrap(),
+    ]);
+
+    let evidence_checks = [
+        "length", "coverage", "quality", "primer", "fixed", "onlist", "random",
+    ];
+    let results = parsed["results"].as_array().unwrap();
+    for check in evidence_checks {
+        let matching = results
+            .iter()
+            .filter(|result| {
+                result["check"] == check
+                    && result["files"] == serde_json::json!(["synthetic_R1.fastq"])
+            })
+            .collect::<Vec<_>>();
+        assert!(!matching.is_empty(), "missing {check} result");
+        for result in matching {
+            assert!(has_assessment(result, "no_reads_observed"), "{check}");
+            assert!(
+                !result["assessment"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|assessment| assessment["type"] == "pass"),
+                "{check} passed without reads"
+            );
+        }
+    }
+
+    let length = find_result(&parsed, |result| result["check"] == "length");
+    assert!(metric_value(length, "observed", "observed_min_len").is_null());
+    assert!(metric_value(length, "observed", "observed_max_len").is_null());
+    assert!(metric_value(length, "observed", "out_of_range_fraction").is_null());
+
+    let onlist = find_result(&parsed, |result| result["check"] == "onlist");
+    assert!(metric_value(onlist, "observed", "exact_onlist_fraction").is_null());
+
+    let random = find_result(&parsed, |result| result["check"] == "random");
+    assert!(metric_value(random, "observed", "sequence_entropy_bits").is_null());
+    assert!(metric_value(random, "observed", "sequence_entropy_fraction").is_null());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_check_json_reports_uncovered_regions() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let fastq = root.join("synthetic_R1.fastq");
+    fs::write(&fastq, b"@short\nAC\n+\nFF\n").unwrap();
+
+    let parsed = parse_json(&[
+        "check",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        fastq.to_str().unwrap(),
+    ]);
+
+    for check in ["coverage", "quality", "fixed", "onlist", "random"] {
+        assert!(
+            parsed["results"].as_array().unwrap().iter().any(|result| {
+                result["check"] == check && has_assessment(result, "region_not_covered")
+            }),
+            "missing uncovered-region assessment for {check}"
+        );
+    }
+
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -310,15 +448,13 @@ observed:
     - file_id=synthetic_R1.fastq input_path=tests/fixtures/synthetic/fastqs/synthetic_R1.fastq matched_by=file_id read_id=synthetic_R1
   - missing_expected_file_ids:
     (none)
-  - primer_classifications:
-    - classification=fixed_scannable file_id=synthetic_R1.fastq input_path=tests/fixtures/synthetic/fastqs/synthetic_R1.fastq primer_id=primer primer_region_id=primer read_id=synthetic_R1 reason=null scannable=true
 
 check: fixed
 files: synthetic_R1.fastq
 reads: synthetic_R1
 regions: linker
 assessment:
-  - [interpretation] fixed_exact_match_partial: Fixed region 'linker' matches exactly in some covered reads, with the dominant orientation 'forward'.
+  - [interpretation] fixed_exact_match_partial: Some covered reads exactly match fixed region 'linker' in the expected 'forward' orientation.
 expected:
   - expected_sequence: TT bases
   - expected_coordinates:
@@ -379,6 +515,74 @@ fn test_onlist_json_synthetic_reports_offlist_sequences() {
 }
 
 #[test]
+fn test_onlist_json_matches_projected_prefixes_of_partial_region() {
+    let parsed = parse_json(&[
+        "onlist",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/partial_onlist/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/partial_onlist/fastqs/partial.fastq",
+    ]);
+    let barcode = find_result(&parsed, |result| {
+        result["check"] == "onlist" && result["regions"] == serde_json::json!(["barcode"])
+    });
+
+    assert_eq!(metric_value(barcode, "observed", "onlist_entry_count"), 3);
+    assert_eq!(
+        metric_value(barcode, "observed", "projected_onlist_entry_count"),
+        2
+    );
+    assert_eq!(metric_value(barcode, "observed", "exact_onlist_count"), 3);
+    assert_eq!(metric_value(barcode, "observed", "offlist_count"), 1);
+    assert_eq!(
+        metric_value(barcode, "observed", "exact_onlist_fraction"),
+        0.75
+    );
+    assert!(has_assessment(barcode, "offlist_sequences_detected"));
+}
+
+#[test]
+fn test_onlist_json_reverse_complements_partial_negative_region() {
+    let parsed = parse_json(&[
+        "onlist",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/neg_onlist/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/neg_onlist/fastqs/neg.fastq",
+    ]);
+    let barcode = find_result(&parsed, |result| {
+        result["check"] == "onlist" && result["regions"] == serde_json::json!(["barcode"])
+    });
+
+    assert_eq!(
+        metric_value(barcode, "expected", "expected_region")[0]["start"],
+        2
+    );
+    assert_eq!(
+        metric_value(barcode, "expected", "expected_region")[0]["stop"],
+        3
+    );
+    assert_eq!(metric_value(barcode, "observed", "onlist_entry_count"), 2);
+    assert_eq!(
+        metric_value(barcode, "observed", "projected_onlist_entry_count"),
+        2
+    );
+    assert_eq!(metric_value(barcode, "observed", "exact_onlist_count"), 2);
+    assert_eq!(metric_value(barcode, "observed", "offlist_count"), 0);
+    assert!(has_assessment(barcode, "all_sequences_onlist"));
+}
+
+#[test]
 fn test_cut_and_hist_json_report_atomic_results() {
     let cut = parse_json(&[
         "cut",
@@ -433,6 +637,64 @@ fn test_cut_and_hist_json_report_atomic_results() {
 }
 
 #[test]
+fn test_cut_and_hist_warn_when_region_has_no_evidence() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let fastq = root.join("synthetic_R1.fastq");
+    fs::write(&fastq, b"@short\nAC\n+\nII\n").unwrap();
+
+    for command in ["cut", "hist"] {
+        let parsed = parse_json(&[
+            command,
+            "--format",
+            "json",
+            "-s",
+            "tests/fixtures/synthetic/spec.yaml",
+            "-m",
+            "rna",
+            "-r",
+            "cdna",
+            "-n",
+            "0",
+            fastq.to_str().unwrap(),
+        ]);
+        let result = find_result(&parsed, |result| {
+            result["check"] == command && result["regions"] == serde_json::json!(["cdna"])
+        });
+
+        assert_eq!(metric_value(result, "observed", "sampled_count"), 1);
+        assert_eq!(metric_value(result, "observed", "covered_count"), 0);
+        assert!(has_assessment(result, "region_not_covered"));
+    }
+
+    fs::write(&fastq, b"").unwrap();
+    for command in ["cut", "hist"] {
+        let parsed = parse_json(&[
+            command,
+            "--format",
+            "json",
+            "-s",
+            "tests/fixtures/synthetic/spec.yaml",
+            "-m",
+            "rna",
+            "-r",
+            "cdna",
+            "-n",
+            "0",
+            fastq.to_str().unwrap(),
+        ]);
+        let result = find_result(&parsed, |result| {
+            result["check"] == command && result["regions"] == serde_json::json!(["cdna"])
+        });
+
+        assert_eq!(metric_value(result, "observed", "sampled_count"), 0);
+        assert!(has_assessment(result, "no_reads_observed"));
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn test_coverage_json_uses_current_seqspec_fixture() {
     let parsed = parse_json(&[
         "coverage",
@@ -480,7 +742,7 @@ fn test_coverage_json_uses_current_seqspec_fixture() {
 }
 
 #[test]
-fn test_coverage_surfaces_duplicate_assignment_as_results() {
+fn test_coverage_does_not_duplicate_seqspec_overlap_diagnostics() {
     let parsed = parse_json(&[
         "coverage",
         "--format",
@@ -495,35 +757,771 @@ fn test_coverage_surfaces_duplicate_assignment_as_results() {
         "tests/fixtures/bad_geometry/fastqs/bad_R2.fastq",
     ]);
 
-    let shared_barcode = find_result(&parsed, |result| {
-        result["check"] == "coverage"
-            && result["regions"] == serde_json::json!(["barcode"])
-            && has_assessment(result, "shared_region_id_visible_in_multiple_reads")
-    });
-    assert!(shared_barcode["assessment"][0]["description"]
-        .as_str()
+    let assessment_codes = parsed["results"]
+        .as_array()
         .unwrap()
-        .contains("intended paired-end overlap"));
+        .iter()
+        .flat_map(|result| result["assessment"].as_array().into_iter().flatten())
+        .filter_map(|assessment| assessment["code"].as_str())
+        .collect::<Vec<_>>();
 
-    let shared_region_type = find_result(&parsed, |result| {
-        result["check"] == "coverage"
-            && result["regions"].as_array().unwrap().is_empty()
-            && has_assessment(result, "shared_region_type_visible_in_multiple_reads")
-            && metric_value(result, "expected", "projected_coordinates_by_read")[0]["region_type"]
-                == serde_json::json!(["RGN:partition:cell"])
-    });
-    assert!(has_assessment(
-        shared_region_type,
-        "shared_region_type_visible_in_multiple_reads"
-    ));
+    assert!(!assessment_codes.contains(&"shared_region_id_visible_in_multiple_reads"));
+    assert!(!assessment_codes.contains(&"shared_region_type_visible_in_multiple_reads"));
+}
+
+#[test]
+fn test_overlap_reports_agreement_per_shared_region_in_library_orientation() {
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "2",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+    ]);
+
+    assert_eq!(parsed["meta"]["command"], "overlap");
+    let overlaps = parsed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|result| result["check"] == "overlap")
+        .collect::<Vec<_>>();
+    assert_eq!(overlaps.len(), 2);
+
+    for region_id in ["shared_umi", "shared_insert"] {
+        let result = overlaps
+            .iter()
+            .find(|result| result["regions"] == serde_json::json!([region_id]))
+            .unwrap();
+        assert_eq!(metric_value(result, "observed", "paired_record_count"), 2);
+        assert_eq!(metric_value(result, "observed", "compared_base_count"), 6);
+        assert_eq!(metric_value(result, "observed", "mismatch_base_count"), 0);
+        assert_eq!(metric_value(result, "observed", "agreement_fraction"), 1.0);
+        assert_eq!(
+            metric_value(result, "observed", "record_count_consistent"),
+            &Value::Null
+        );
+        assert!(has_assessment(result, "overlap_sequences_agree"));
+    }
+
+    let shared_insert = overlaps
+        .iter()
+        .find(|result| result["regions"] == serde_json::json!(["shared_insert"]))
+        .unwrap();
     assert_eq!(
-        metric_value(shared_region_type, "expected", "shared_region_type_term"),
-        "RGN:partition:cell"
+        metric_value(shared_insert, "expected", "shared_region")[0]["shared_start"],
+        7
+    );
+    assert_eq!(
+        metric_value(shared_insert, "expected", "shared_region")[0]["coordinate_basis"],
+        "seqspec_max_len"
+    );
+    assert_eq!(
+        metric_value(shared_insert, "expected", "read_projections")[1]["strand"],
+        "neg"
+    );
+
+    let reversed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "2",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+    ]);
+    let reversed_insert = find_result(&reversed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_insert"])
+    });
+    assert_eq!(
+        metric_value(reversed_insert, "observed", "mismatch_base_count"),
+        0
     );
 }
 
 #[test]
-fn test_coverage_groups_ontology_terms_and_preserves_multiple_roles() {
+fn test_overlap_reads_synchronized_gzip_fastqs() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let r1 = root.join("overlap_R1.fastq.gz");
+    let r2 = root.join("overlap_R2.fastq.gz");
+    for (path, contents) in [
+        (&r1, "@pair1/1\nACGTAA\n+\nFFFFFF\n"),
+        (&r2, "@pair1/2\nTTACGT\n+\nFFFFFF\n"),
+    ] {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(contents.as_bytes()).unwrap();
+        fs::write(path, encoder.finish().unwrap()).unwrap();
+    }
+
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_umi = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert_eq!(
+        metric_value(shared_umi, "observed", "paired_record_count"),
+        1
+    );
+    assert_eq!(
+        metric_value(shared_umi, "observed", "mismatch_base_count"),
+        0
+    );
+    assert!(has_assessment(shared_umi, "overlap_sequences_agree"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_overlap_localizes_mismatch_within_its_region() {
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+    ]);
+
+    let shared_umi = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert_eq!(
+        metric_value(shared_umi, "observed", "compared_base_count"),
+        9
+    );
+    assert_eq!(
+        metric_value(shared_umi, "observed", "mismatch_base_count"),
+        0
+    );
+    assert!(has_assessment(shared_umi, "overlap_sequences_agree"));
+
+    let shared_insert = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_insert"])
+    });
+    assert_eq!(
+        metric_value(shared_insert, "observed", "compared_base_count"),
+        9
+    );
+    assert_eq!(
+        metric_value(shared_insert, "observed", "mismatch_base_count"),
+        1
+    );
+    assert_eq!(
+        metric_value(shared_insert, "observed", "fully_matching_record_count"),
+        2
+    );
+    let positions = metric_value(shared_insert, "observed", "position_agreement")
+        .as_array()
+        .unwrap();
+    assert_eq!(positions.len(), 3);
+    assert_eq!(positions[2]["region_position"], 3);
+    assert_eq!(positions[2]["mismatch_base_count"], 1);
+    assert!(has_assessment(shared_insert, "overlap_sequence_mismatch"));
+}
+
+#[test]
+fn test_overlap_threshold_is_configurable_and_check_includes_overlap() {
+    let parsed = parse_json(&[
+        "check",
+        "--format",
+        "json",
+        "--maximum-overlap-mismatch-fraction",
+        "0.4",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+    ]);
+
+    let overlaps = parsed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|result| result["check"] == "overlap")
+        .collect::<Vec<_>>();
+    assert_eq!(overlaps.len(), 2);
+    let shared_insert = overlaps
+        .iter()
+        .find(|result| result["regions"] == serde_json::json!(["shared_insert"]))
+        .unwrap();
+    assert_eq!(
+        metric_value(
+            shared_insert,
+            "expected",
+            "maximum_overlap_mismatch_fraction"
+        ),
+        0.4
+    );
+    assert!(has_assessment(shared_insert, "overlap_sequences_agree"));
+
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "--maximum-overlap-mismatch-fraction",
+        "0.2",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+    ]);
+    let shared_insert = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_insert"])
+    });
+    assert!(
+        metric_value(shared_insert, "observed", "mismatch_fraction")
+            .as_f64()
+            .unwrap()
+            < 0.2
+    );
+    assert!(
+        metric_value(
+            shared_insert,
+            "observed",
+            "maximum_position_mismatch_fraction"
+        )
+        .as_f64()
+        .unwrap()
+            > 0.2
+    );
+    assert!(has_assessment(shared_insert, "overlap_sequence_mismatch"));
+
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "--maximum-overlap-mismatch-fraction",
+        "0.3333333333333333",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+    ]);
+    let shared_insert = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_insert"])
+    });
+    assert!(has_assessment(shared_insert, "overlap_sequences_agree"));
+}
+
+#[test]
+fn test_overlap_reports_partial_and_ambiguous_evidence_without_false_matches() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let r1 = root.join("overlap_R1.fastq");
+    let r2 = root.join("overlap_R2.fastq");
+    fs::write(&r1, "@partial/1\nACGT\n+\nFFFF\n").unwrap();
+    fs::write(&r2, "@partial/2\nTTACGT\n+\nFFFFFF\n").unwrap();
+
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_insert = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_insert"])
+    });
+    assert_eq!(
+        metric_value(shared_insert, "observed", "partially_observed_record_count"),
+        1
+    );
+    assert_eq!(
+        metric_value(shared_insert, "observed", "compared_base_count"),
+        1
+    );
+    assert!(has_assessment(shared_insert, "overlap_evidence_incomplete"));
+
+    fs::write(&r1, "@negative-partial/1\nACGTAA\n+\nFFFFFF\n").unwrap();
+    fs::write(&r2, "@negative-partial/2\nTT\n+\nFF\n").unwrap();
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_insert = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_insert"])
+    });
+    assert_eq!(
+        metric_value(shared_insert, "observed", "partially_observed_record_count"),
+        1
+    );
+    assert_eq!(
+        metric_value(shared_insert, "observed", "compared_base_count"),
+        2
+    );
+    assert_eq!(
+        metric_value(shared_insert, "observed", "mismatch_base_count"),
+        0
+    );
+    assert!(has_assessment(shared_insert, "overlap_evidence_incomplete"));
+
+    fs::write(&r1, "@short/1\nACG\n+\nFFF\n").unwrap();
+    fs::write(&r2, "@short/2\nTTACGT\n+\nFFFFFF\n").unwrap();
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_insert = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_insert"])
+    });
+    assert_eq!(
+        metric_value(shared_insert, "observed", "unobserved_record_count"),
+        1
+    );
+    assert_eq!(
+        metric_value(shared_insert, "observed", "observed_base_pair_count"),
+        0
+    );
+    assert!(has_assessment(shared_insert, "overlap_not_observed"));
+
+    fs::write(&r1, "@ambiguous/1\nNNNNNN\n+\nFFFFFF\n").unwrap();
+    fs::write(&r2, "@ambiguous/2\nNNNNNN\n+\nFFFFFF\n").unwrap();
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_umi = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert_eq!(
+        metric_value(shared_umi, "observed", "compared_base_count"),
+        0
+    );
+    assert_eq!(
+        metric_value(shared_umi, "observed", "unresolved_base_count"),
+        3
+    );
+    assert!(has_assessment(shared_umi, "overlap_not_comparable"));
+
+    fs::write(&r1, "@sparse/1\nANNTTT\n+\nFFFFFF\n").unwrap();
+    fs::write(&r2, "@sparse/2\nAAANNT\n+\nFFFFFF\n").unwrap();
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_umi = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert_eq!(
+        metric_value(shared_umi, "observed", "compared_base_count"),
+        1
+    );
+    assert_eq!(
+        metric_value(shared_umi, "observed", "unresolved_base_count"),
+        2
+    );
+    assert!(has_assessment(shared_umi, "overlap_evidence_incomplete"));
+
+    fs::write(&r1, "@sparse-mismatch/1\nANNTTT\n+\nFFFFFF\n").unwrap();
+    fs::write(&r2, "@sparse-mismatch/2\nAAANNG\n+\nFFFFFF\n").unwrap();
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_umi = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert_eq!(
+        metric_value(shared_umi, "observed", "mismatch_base_count"),
+        1
+    );
+    assert!(has_assessment(shared_umi, "overlap_sequence_mismatch"));
+    assert!(has_assessment(shared_umi, "overlap_evidence_incomplete"));
+    assert!(!has_assessment(shared_umi, "overlap_sequences_agree"));
+
+    let mut position_r1 = String::new();
+    let mut position_r2 = String::new();
+    for index in 0..10 {
+        let (r1_sequence, r2_sequence) = if index < 7 {
+            ("AAATTT", "AAATTT")
+        } else {
+            ("AANTTT", "AAANTT")
+        };
+        position_r1.push_str(&format!("@position-{index}/1\n{r1_sequence}\n+\nFFFFFF\n"));
+        position_r2.push_str(&format!("@position-{index}/2\n{r2_sequence}\n+\nFFFFFF\n"));
+    }
+    fs::write(&r1, position_r1).unwrap();
+    fs::write(&r2, position_r2).unwrap();
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_umi = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert_eq!(
+        metric_value(shared_umi, "observed", "comparable_fraction"),
+        0.9
+    );
+    assert_eq!(
+        metric_value(
+            shared_umi,
+            "observed",
+            "minimum_position_comparable_fraction"
+        ),
+        0.7
+    );
+    assert!(has_assessment(shared_umi, "overlap_evidence_incomplete"));
+    assert!(!has_assessment(shared_umi, "overlap_sequences_agree"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_overlap_reports_no_evidence_and_rejects_unpaired_record_names() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let r1 = root.join("overlap_R1.fastq");
+    let r2 = root.join("overlap_R2.fastq");
+    fs::write(&r1, "").unwrap();
+    fs::write(&r2, "").unwrap();
+
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_umi = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert_eq!(
+        metric_value(shared_umi, "observed", "paired_record_count"),
+        0
+    );
+    assert!(has_assessment(shared_umi, "no_paired_reads_observed"));
+
+    fs::write(&r1, "@left/1\nACGTAA\n+\nFFFFFF\n").unwrap();
+    fs::write(&r2, "@right/2\nTTACGT\n+\nFFFFFF\n").unwrap();
+    let stderr = run_failure(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    assert!(stderr.contains("FASTQ records are not paired at record 1"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_overlap_reports_different_paired_fastq_record_counts() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let r1 = root.join("overlap_R1.fastq");
+    let r2 = root.join("overlap_R2.fastq");
+    fs::write(
+        &r1,
+        "@pair1/1\nACGTAA\n+\nFFFFFF\n@pair2/1\nCCCCGG\n+\nFFFFFF\n",
+    )
+    .unwrap();
+    fs::write(&r2, "@pair1/2\nTTACGT\n+\nFFFFFF\n").unwrap();
+
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let shared_umi = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert_eq!(
+        metric_value(shared_umi, "observed", "paired_record_count"),
+        1
+    );
+    assert_eq!(
+        metric_value(shared_umi, "observed", "record_count_consistent"),
+        false
+    );
+    assert!(has_assessment(shared_umi, "overlap_record_count_mismatch"));
+
+    let bounded = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/overlap/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "1",
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    let bounded_umi = find_result(&bounded, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    assert!(metric_value(bounded_umi, "observed", "record_count_consistent").is_null());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_overlap_does_not_compare_indeterminate_variable_length_geometry() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let spec_path = root.join("spec.yaml");
+    let spec = fs::read_to_string("tests/fixtures/overlap/spec.yaml")
+        .unwrap()
+        .replace("    min_len: 14\n    max_len: 14", "    min_len: 13\n    max_len: 14")
+        .replace(
+            "        name: Shared UMI\n        sequence_type: random\n        sequence: XXX\n        min_len: 3\n        max_len: 3",
+            "        name: Shared UMI\n        sequence_type: random\n        sequence: XXX\n        min_len: 2\n        max_len: 3",
+        );
+    fs::write(&spec_path, spec).unwrap();
+
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        spec_path.to_str().unwrap(),
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+    ]);
+    for region_id in ["shared_umi", "shared_insert"] {
+        let result = find_result(&parsed, |result| {
+            result["check"] == "overlap" && result["regions"] == serde_json::json!([region_id])
+        });
+        assert_eq!(
+            metric_value(result, "expected", "shared_region")[0]["comparison_supported"],
+            false
+        );
+        assert_eq!(metric_value(result, "observed", "compared_base_count"), 0);
+        assert!(has_assessment(result, "overlap_geometry_indeterminate"));
+        assert!(!has_assessment(result, "overlap_sequences_agree"));
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_overlap_reports_when_no_operational_comparison_applies() {
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/synthetic/fastqs/synthetic_R1.fastq",
+    ]);
+    let overlap = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"].as_array().unwrap().is_empty()
+    });
+    assert!(has_assessment(overlap, "no_paired_overlap_inputs"));
+    assert_eq!(
+        metric_value(overlap, "observed", "shared_region_segment_count"),
+        0
+    );
+
+    let spec_path = temp_path("yaml");
+    let spec = fs::read_to_string("tests/fixtures/overlap/spec.yaml")
+        .unwrap()
+        .replacen(
+            "    min_len: 6\n    max_len: 6",
+            "    min_len: 1\n    max_len: 1",
+            1,
+        )
+        .replacen(
+            "    min_len: 6\n    max_len: 6",
+            "    min_len: 1\n    max_len: 1",
+            1,
+        );
+    fs::write(&spec_path, spec).unwrap();
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        &spec_path,
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+    ]);
+    let overlap = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"].as_array().unwrap().is_empty()
+    });
+    assert!(has_assessment(overlap, "no_shared_region_segments"));
+
+    fs::remove_file(spec_path).unwrap();
+}
+
+#[test]
+fn test_overlap_reports_possible_overlap_from_variable_region_contraction() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let spec_path = root.join("spec.yaml");
+    let spec = fs::read_to_string("tests/fixtures/overlap/spec.yaml")
+        .unwrap()
+        .replace("    min_len: 14\n    max_len: 14", "    min_len: 11\n    max_len: 14")
+        .replace(
+            "        name: Shared UMI\n        sequence_type: random\n        sequence: XXX\n        min_len: 3\n        max_len: 3",
+            "        name: Shared UMI\n        sequence_type: random\n        sequence: XXX\n        min_len: 0\n        max_len: 3",
+        )
+        .replace("    min_len: 6\n    max_len: 6", "    min_len: 2\n    max_len: 2");
+    fs::write(&spec_path, spec).unwrap();
+
+    let parsed = parse_json(&[
+        "overlap",
+        "--format",
+        "json",
+        "-s",
+        spec_path.to_str().unwrap(),
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+        "tests/fixtures/overlap/fastqs/overlap_R2.fastq",
+    ]);
+    let overlap = find_result(&parsed, |result| {
+        result["check"] == "overlap" && result["regions"] == serde_json::json!(["shared_umi"])
+    });
+    let geometry = &metric_value(overlap, "expected", "overlap_geometry")[0];
+    assert_eq!(geometry["maximum_coordinate_gap"], 2);
+    assert_eq!(geometry["maximum_length_contraction"], 3);
+    assert_eq!(geometry["comparison_supported"], false);
+    assert!(overlap.get("observed").is_none());
+    assert!(has_assessment(overlap, "overlap_geometry_indeterminate"));
+    assert!(!has_assessment(overlap, "no_shared_region_segments"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_coverage_preserves_multiple_region_roles() {
     let parsed = parse_json(&[
         "coverage",
         "--format",
@@ -537,22 +1535,6 @@ fn test_coverage_groups_ontology_terms_and_preserves_multiple_roles() {
         "tests/fixtures/bad_geometry/fastqs/bad_R1.fastq",
         "tests/fixtures/bad_geometry/fastqs/bad_R2.fastq",
     ]);
-
-    let shared_cell_partition = find_result(&parsed, |result| {
-        result["check"] == "coverage"
-            && result["regions"].as_array().unwrap().is_empty()
-            && has_assessment(result, "shared_region_type_visible_in_multiple_reads")
-            && metric_value(result, "expected", "projected_coordinates_by_read")[0]["region_type"]
-                == serde_json::json!(["RGN:partition:cell"])
-    });
-    assert!(shared_cell_partition["assessment"][0]["description"]
-        .as_str()
-        .unwrap()
-        .contains("RGN:partition:cell"));
-    assert_eq!(
-        metric_value(shared_cell_partition, "expected", "shared_region_type_term"),
-        "RGN:partition:cell"
-    );
 
     let guide = find_result(&parsed, |result| {
         result["check"] == "coverage" && result["regions"] == serde_json::json!(["feature"])
@@ -630,7 +1612,71 @@ fn test_unmatched_input_fails_before_scanning() {
 }
 
 #[test]
-fn test_random_json_reports_sequence_entropy_against_max() {
+fn test_read_commands_reject_future_and_structurally_invalid_specs() {
+    let source = fs::read_to_string("tests/fixtures/synthetic/spec.yaml").unwrap();
+
+    let future_path = temp_path("yaml");
+    fs::write(
+        &future_path,
+        source.replacen("seqspec_version: 0.4.0", "seqspec_version: 9.0.0", 1),
+    )
+    .unwrap();
+    let future_stderr = run_failure(&[
+        "length",
+        "-s",
+        &future_path,
+        "-m",
+        "rna",
+        "tests/fixtures/synthetic/fastqs/synthetic_R1.fastq",
+    ]);
+    assert!(future_stderr.contains("unsupported seqspec_version '9.0.0'"));
+
+    let invalid_path = temp_path("yaml");
+    fs::write(
+        &invalid_path,
+        source.replacen(
+            "    max_len: 12\n    strand: pos",
+            "    max_len: 100\n    strand: pos",
+            1,
+        ),
+    )
+    .unwrap();
+    let invalid_stderr = run_failure(&[
+        "length",
+        "-s",
+        &invalid_path,
+        "-m",
+        "rna",
+        "tests/fixtures/synthetic/fastqs/synthetic_R1.fastq",
+    ]);
+    assert!(invalid_stderr.contains("seqspec schema or structural validation failed"));
+    assert!(invalid_stderr.contains("check_read_length_against_library"));
+
+    let current_source = fs::read_to_string("tests/fixtures/overlap/spec.yaml").unwrap();
+    let schema_invalid_path = temp_path("yaml");
+    fs::write(
+        &schema_invalid_path,
+        current_source.replacen("    strand: pos", "    strand: sideways", 1),
+    )
+    .unwrap();
+    let schema_stderr = run_failure(&[
+        "length",
+        "-s",
+        &schema_invalid_path,
+        "-m",
+        "rna",
+        "tests/fixtures/overlap/fastqs/overlap_R1.fastq",
+    ]);
+    assert!(schema_stderr.contains("seqspec schema or structural validation failed"));
+    assert!(schema_stderr.contains("check_schema"));
+
+    fs::remove_file(future_path).unwrap();
+    fs::remove_file(invalid_path).unwrap();
+    fs::remove_file(schema_invalid_path).unwrap();
+}
+
+#[test]
+fn test_random_json_reports_finite_sample_sequence_entropy() {
     let parsed = parse_json(&[
         "random",
         "--format",
@@ -668,11 +1714,23 @@ fn test_random_json_reports_sequence_entropy_against_max() {
             .unwrap(),
         4.0
     );
+    assert_eq!(
+        metric_value(umi, "observed", "max_observable_entropy_bits")
+            .as_f64()
+            .unwrap(),
+        2.0
+    );
+    assert_eq!(
+        metric_value(umi, "observed", "unique_sequence_fraction")
+            .as_f64()
+            .unwrap(),
+        0.75
+    );
     assert!(
         (metric_value(umi, "observed", "sequence_entropy_fraction")
             .as_f64()
             .unwrap()
-            - 0.375)
+            - 0.75)
             .abs()
             < 1e-9
     );
@@ -698,7 +1756,208 @@ fn test_random_json_reports_sequence_entropy_against_max() {
 }
 
 #[test]
-fn test_fixed_json_matches_reverse_complement_on_negative_strand() {
+fn test_random_entropy_excludes_ambiguous_sequences() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let fastq = root.join("synthetic_R1.fastq");
+    let source = fs::read_to_string("tests/fixtures/synthetic/fastqs/synthetic_R1.fastq")
+        .unwrap()
+        .replace("ACGTTTGGCCCC", "ACGTTTNNCCCC");
+    fs::write(&fastq, source).unwrap();
+
+    let parsed = parse_json(&[
+        "random",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        fastq.to_str().unwrap(),
+    ]);
+    let umi = find_result(&parsed, |result| {
+        result["check"] == "random" && result["regions"] == serde_json::json!(["umi"])
+    });
+
+    assert_eq!(metric_value(umi, "observed", "canonical_sequence_count"), 3);
+    assert_eq!(metric_value(umi, "observed", "ambiguous_sequence_count"), 1);
+    assert_eq!(
+        metric_value(umi, "observed", "ambiguous_sequence_fraction"),
+        0.25
+    );
+    assert!(
+        metric_value(umi, "observed", "sequence_entropy_fraction")
+            .as_f64()
+            .unwrap()
+            <= 1.0
+    );
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_quality_json_reports_region_specific_phred_metrics() {
+    let parsed = parse_json(&[
+        "quality",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/quality/fastqs/synthetic_R1.fastq",
+    ]);
+
+    let barcode = find_result(&parsed, |result| {
+        result["check"] == "quality" && result["regions"] == serde_json::json!(["barcode"])
+    });
+    assert_eq!(metric_value(barcode, "observed", "sampled_count"), 5);
+    assert_eq!(metric_value(barcode, "observed", "covered_count"), 4);
+    assert_eq!(metric_value(barcode, "observed", "short_read_count"), 1);
+    assert_eq!(metric_value(barcode, "observed", "base_count"), 16);
+    assert_eq!(metric_value(barcode, "observed", "mean_phred"), 32.5);
+    assert_eq!(
+        metric_value(barcode, "observed", "observed_minimum_phred"),
+        10
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "observed_maximum_phred"),
+        40
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "low_quality_base_count"),
+        4
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "low_quality_base_fraction"),
+        0.25
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "position_quality")[0]["region_position"],
+        1
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "position_quality")[0]["read_position"],
+        1
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "position_quality")[0]["mean_phred"],
+        32.5
+    );
+    assert!(has_assessment(barcode, "region_quality_below_threshold"));
+
+    let linker = find_result(&parsed, |result| {
+        result["check"] == "quality" && result["regions"] == serde_json::json!(["linker"])
+    });
+    assert_eq!(metric_value(linker, "observed", "mean_phred"), 40.0);
+    assert_eq!(
+        metric_value(linker, "observed", "low_quality_base_fraction"),
+        0.0
+    );
+    assert!(has_assessment(linker, "region_quality_within_threshold"));
+}
+
+#[test]
+fn test_quality_policy_is_configurable_in_check() {
+    let parsed = parse_json(&[
+        "check",
+        "--format",
+        "json",
+        "--maximum-low-quality-fraction",
+        "0.25",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/quality/fastqs/synthetic_R1.fastq",
+    ]);
+
+    let barcode = find_result(&parsed, |result| {
+        result["check"] == "quality" && result["regions"] == serde_json::json!(["barcode"])
+    });
+    assert_eq!(
+        metric_value(barcode, "expected", "maximum_low_quality_fraction"),
+        0.25
+    );
+    assert!(has_assessment(barcode, "region_quality_within_threshold"));
+}
+
+#[test]
+fn test_quality_warns_when_one_cycle_fails_but_region_average_passes() {
+    let parsed = parse_json(&[
+        "quality",
+        "--format",
+        "json",
+        "--maximum-low-quality-fraction",
+        "0.3",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/quality_cycle/fastqs/synthetic_R1.fastq",
+    ]);
+    let barcode = find_result(&parsed, |result| {
+        result["check"] == "quality" && result["regions"] == serde_json::json!(["barcode"])
+    });
+
+    assert_eq!(
+        metric_value(barcode, "observed", "low_quality_base_fraction"),
+        0.25
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "maximum_position_low_quality_fraction"),
+        1.0
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "position_quality")[0]["low_quality_base_fraction"],
+        1.0
+    );
+    assert!(has_assessment(barcode, "region_quality_below_threshold"));
+}
+
+#[test]
+fn test_scanner_rejects_records_without_fastq_scores_for_all_commands() {
+    let root = Path::new(&temp_path("dir")).with_extension("");
+    fs::create_dir_all(&root).unwrap();
+    let fasta = root.join("synthetic_R1.fastq");
+    fs::write(&fasta, b">read1\nACGTTTGGCCCC\n").unwrap();
+
+    let quality_stderr = run_failure(&[
+        "quality",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        fasta.to_str().unwrap(),
+    ]);
+    let length_stderr = run_failure(&[
+        "length",
+        "-s",
+        "tests/fixtures/synthetic/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        fasta.to_str().unwrap(),
+    ]);
+
+    assert!(quality_stderr.contains("has no FASTQ quality scores"));
+    assert!(length_stderr.contains("has no FASTQ quality scores"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_fixed_json_reverse_complements_sequence_on_negative_strand() {
     let parsed = parse_json(&[
         "fixed",
         "--format",
@@ -715,6 +1974,14 @@ fn test_fixed_json_matches_reverse_complement_on_negative_strand() {
         result["check"] == "fixed" && result["regions"] == serde_json::json!(["target"])
     });
 
+    assert_eq!(
+        metric_value(target, "expected", "expected_sequence"),
+        "GCAT"
+    );
+    assert_eq!(
+        metric_value(target, "expected", "primary_orientation"),
+        "reverse_complement"
+    );
     assert_eq!(metric_value(target, "observed", "exact_match_count"), 3);
     assert_eq!(
         metric_value(target, "observed", "top_nonmatching_sequences")
@@ -742,7 +2009,31 @@ fn test_fixed_json_matches_reverse_complement_on_negative_strand() {
 }
 
 #[test]
-fn test_primer_json_reports_hits_and_classification() {
+fn test_fixed_json_matches_projected_prefix_of_partial_region() {
+    let parsed = parse_json(&[
+        "fixed",
+        "--format",
+        "json",
+        "-s",
+        "tests/fixtures/partial_fixed/spec.yaml",
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "tests/fixtures/partial_fixed/fastqs/partial.fastq",
+    ]);
+    let linker = find_result(&parsed, |result| {
+        result["check"] == "fixed" && result["regions"] == serde_json::json!(["linker"])
+    });
+
+    assert_eq!(metric_value(linker, "expected", "expected_sequence"), "T");
+    assert_eq!(metric_value(linker, "observed", "covered_count"), 2);
+    assert_eq!(metric_value(linker, "observed", "exact_match_count"), 2);
+    assert!(has_assessment(linker, "fixed_exact_match_complete"));
+}
+
+#[test]
+fn test_primer_json_reports_observed_hits() {
     let parsed = parse_json(&[
         "primer",
         "--format",
@@ -759,11 +2050,6 @@ fn test_primer_json_reports_hits_and_classification() {
         result["check"] == "primer" && result["files"] == serde_json::json!(["fixed.fastq"])
     });
 
-    assert_eq!(
-        metric_value(result, "observed", "primer_classification_kind"),
-        "fixed_scannable"
-    );
-    assert_eq!(metric_value(result, "observed", "primer_scannable"), true);
     assert_eq!(
         metric_value(result, "observed", "forward_start_hit_count"),
         1
@@ -806,7 +2092,7 @@ fn test_primer_json_reports_hits_and_classification() {
 }
 
 #[test]
-fn test_primer_json_reports_ghost_primer() {
+fn test_primer_json_skips_zero_length_anchor() {
     let parsed = parse_json(&[
         "primer",
         "--format",
@@ -819,21 +2105,18 @@ fn test_primer_json_reports_ghost_primer() {
         "0",
         "tests/fixtures/primer_cases/fastqs/ghost.fastq",
     ]);
-    let result = find_result(&parsed, |result| {
-        result["check"] == "primer" && result["files"] == serde_json::json!(["ghost.fastq"])
-    });
+    assert!(parsed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|result| result["check"] != "primer"));
 
-    assert_eq!(
-        metric_value(result, "observed", "primer_classification_kind"),
-        "ghost_primer"
-    );
-    assert_eq!(metric_value(result, "observed", "primer_scannable"), false);
-    assert_eq!(metric_value(result, "observed", "sampled_count"), 3);
-    assert!(has_assessment(result, "ghost_primer_anchor"));
+    let input_check = find_result(&parsed, |result| result["check"] == "input_check");
+    assert!(!has_assessment(input_check, "non_scannable_primer"));
 }
 
 #[test]
-fn test_primer_json_reports_non_scannable_primer() {
+fn test_primer_json_skips_non_concrete_anchor() {
     let parsed = parse_json(&[
         "primer",
         "--format",
@@ -846,19 +2129,14 @@ fn test_primer_json_reports_non_scannable_primer() {
         "0",
         "tests/fixtures/primer_cases/fastqs/bad.fastq",
     ]);
-    let result = find_result(&parsed, |result| {
-        result["check"] == "primer" && result["files"] == serde_json::json!(["bad.fastq"])
-    });
-
-    assert_eq!(
-        metric_value(result, "observed", "primer_classification_kind"),
-        "non_scannable_primer"
-    );
-    assert_eq!(metric_value(result, "observed", "primer_scannable"), false);
-    assert!(has_assessment(result, "non_scannable_primer"));
+    assert!(parsed["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|result| result["check"] != "primer"));
 
     let input_check = find_result(&parsed, |result| result["check"] == "input_check");
-    assert!(has_assessment(input_check, "non_scannable_primer"));
+    assert!(!has_assessment(input_check, "non_scannable_primer"));
 }
 
 #[test]
@@ -917,28 +2195,28 @@ fn test_onlist_json_uses_upgraded_10x_index_fixture() {
 }
 
 #[test]
-fn test_onlist_missing_resource_is_structured_error() {
-    let parsed = parse_json(&[
-        "onlist",
-        "--format",
-        "json",
-        "-s",
-        "tests/fixtures/broken_onlist/spec.yaml",
-        "-m",
-        "rna",
-        "-n",
-        "0",
-        "tests/fixtures/synthetic/fastqs/synthetic_R1.fastq",
-    ]);
-
-    let result = find_result(&parsed, |result| {
-        result["check"] == "onlist" && result["regions"] == serde_json::json!(["barcode"])
-    });
-    assert_eq!(
-        metric_value(result, "observed", "fetch_load_status"),
-        "error"
-    );
-    assert!(has_assessment(result, "missing_onlist_resource"));
+fn test_onlist_missing_resource_is_an_operational_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_seqcheck"))
+        .current_dir(manifest_dir())
+        .args([
+            "onlist",
+            "--format",
+            "json",
+            "-s",
+            "tests/fixtures/broken_onlist/spec.yaml",
+            "-m",
+            "rna",
+            "-n",
+            "0",
+            "tests/fixtures/synthetic/fastqs/synthetic_R1.fastq",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot load onlist for region 'barcode'"));
+    assert!(stderr.contains("validate the resource with `seqspec check`"));
 }
 
 #[test]

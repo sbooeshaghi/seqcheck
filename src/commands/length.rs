@@ -2,7 +2,7 @@ use crate::context::{load_resolved_inputs, LoadedInputs};
 use crate::report::{
     input_check_result, write_report, AssessmentType, AtomicResult, Report, ResultBuilder,
 };
-use crate::scan::{run_collector, FastqCollector};
+use crate::scan::{run_collector, FastqCollector, FastqRecord};
 use crate::CommonMetricArgs;
 use anyhow::Result;
 
@@ -41,9 +41,7 @@ pub fn run(args: &LengthArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&loaded.input_check, &loaded.inputs));
+    report.results.push(input_check_result(&loaded.input_check));
     report
         .results
         .extend(collect_results(&loaded, args.common.n_reads)?);
@@ -76,7 +74,8 @@ impl LengthCollector {
 impl FastqCollector for LengthCollector {
     type Output = AtomicResult;
 
-    fn observe(&mut self, _sequence: &str, len: usize) -> Result<()> {
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        let len = record.len();
         self.state.min_len = Some(self.state.min_len.map_or(len, |current| current.min(len)));
         self.state.max_len = self.state.max_len.max(len);
         if (len as i64) < self.expected_min_len || (len as i64) > self.expected_max_len {
@@ -86,10 +85,10 @@ impl FastqCollector for LengthCollector {
     }
 
     fn finish(self, sampled_count: usize) -> AtomicResult {
-        let observed_min_len = self.state.min_len.unwrap_or_default();
-        let observed_max_len = self.state.max_len;
+        let observed_min_len = self.state.min_len;
+        let observed_max_len = self.state.min_len.map(|_| self.state.max_len);
         let out_of_range_fraction =
-            crate::report::fraction(self.state.out_of_range_count, sampled_count);
+            crate::report::fraction_or_none(self.state.out_of_range_count, sampled_count);
 
         let mut result =
             ResultBuilder::new("length", vec![self.file_id], vec![self.read_id], Vec::new());
@@ -136,7 +135,21 @@ impl FastqCollector for LengthCollector {
             Some("fraction"),
         );
 
-        if self.state.out_of_range_count == 0 {
+        if sampled_count == 0 {
+            result.assessment(
+                AssessmentType::Warning,
+                "no_reads_observed",
+                "No FASTQ records were observed; read length could not be checked.",
+                vec![expected_min_id, expected_max_id],
+                vec![
+                    sampled_id,
+                    observed_min_id,
+                    observed_max_id,
+                    out_of_range_count_id,
+                    out_of_range_fraction_id,
+                ],
+            );
+        } else if self.state.out_of_range_count == 0 {
             result.assessment(
                 AssessmentType::Pass,
                 "length_in_range",

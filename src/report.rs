@@ -1,5 +1,5 @@
-use crate::context::{InputCheck, ResolvedInput};
-use anyhow::{anyhow, Context, Result};
+use crate::context::InputCheck;
+use anyhow::{anyhow, bail, Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -312,6 +312,12 @@ impl ResultBuilder {
 
 pub fn write_report(output: &Option<PathBuf>, format: OutputFormat, report: &Report) -> Result<()> {
     report.validate()?;
+    let has_error_assessment = report.results.iter().any(|result| {
+        result
+            .assessment
+            .iter()
+            .any(|assessment| assessment.assessment_type == AssessmentType::Error)
+    });
 
     let payload = match format {
         OutputFormat::Text => render_report(report),
@@ -336,10 +342,14 @@ pub fn write_report(output: &Option<PathBuf>, format: OutputFormat, report: &Rep
         }
     }
 
+    if has_error_assessment {
+        bail!("seqcheck report contains one or more error assessments");
+    }
+
     Ok(())
 }
 
-pub fn input_check_result(input_check: &InputCheck, inputs: &[ResolvedInput]) -> AtomicResult {
+pub fn input_check_result(input_check: &InputCheck) -> AtomicResult {
     let matched_files = input_check
         .matched_inputs
         .iter()
@@ -408,26 +418,6 @@ pub fn input_check_result(input_check: &InputCheck, inputs: &[ResolvedInput]) ->
             })
             .collect::<Vec<_>>(),
     );
-    let primer_status_ids = builder.observed_records(
-        "primer_classifications",
-        "Primer classification state for each matched input.",
-        inputs
-            .iter()
-            .map(|input| {
-                json!({
-                    "input_path": input.input_source,
-                    "file_id": input.file_id(),
-                    "read_id": input.read.read_id,
-                    "primer_id": input.read.primer_id,
-                    "primer_region_id": input.primer_region.region_id,
-                    "classification": input.primer_classification.kind,
-                    "scannable": input.primer_classification.scannable,
-                    "reason": input.primer_classification.reason
-                })
-            })
-            .collect::<Vec<_>>(),
-    );
-
     if input_check.missing_expected_files.is_empty() {
         builder.assessment(
             AssessmentType::Pass,
@@ -462,28 +452,6 @@ pub fn input_check_result(input_check: &InputCheck, inputs: &[ResolvedInput]) ->
         );
     }
 
-    for input in inputs {
-        if !input.primer_classification.scannable {
-            builder.assessment(
-                AssessmentType::Warning,
-                "non_scannable_primer",
-                format!(
-                    "Read '{}' primer_id '{}' points to primer region '{}' that is not scannable: {}",
-                    input.read.read_id,
-                    input.read.primer_id,
-                    input.primer_region.region_id,
-                    input
-                        .primer_classification
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| "unknown reason".to_string())
-                ),
-                Vec::new(),
-                vec![primer_status_ids.clone()],
-            );
-        }
-    }
-
     builder.build()
 }
 
@@ -513,6 +481,10 @@ pub fn fraction(numerator: usize, denominator: usize) -> f64 {
     } else {
         numerator as f64 / denominator as f64
     }
+}
+
+pub fn fraction_or_none(numerator: usize, denominator: usize) -> Option<f64> {
+    (denominator > 0).then(|| fraction(numerator, denominator))
 }
 
 pub fn format_fraction(numerator: usize, denominator: usize) -> String {
@@ -904,12 +876,12 @@ mod tests {
             missing_expected_files: Vec::new(),
         };
 
-        let result = input_check_result(&input_check, &[]);
+        let result = input_check_result(&input_check);
         assert_eq!(result.check, "input_check");
         assert_eq!(result.files, vec!["R1.fastq.gz".to_string()]);
         assert_eq!(result.reads, vec!["rna_R1".to_string()]);
         assert_eq!(result.expected.len(), 1);
-        assert_eq!(result.observed.len(), 4);
+        assert_eq!(result.observed.len(), 3);
         assert_eq!(result.assessment[0].code, "all_expected_files_matched");
     }
 }

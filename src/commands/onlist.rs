@@ -5,11 +5,11 @@ use crate::report::{
     input_check_result, top_sequences, write_report, AssessmentType, AtomicResult, Report,
     ResultBuilder,
 };
-use crate::scan::{extract_region, run_collector, FastqCollector};
+use crate::scan::{extract_region, run_collector, FastqCollector, FastqRecord};
+use crate::sequence::project_sequence_to_read;
 use crate::CommonMetricArgs;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::path::Path;
 
 const TOP_SEQUENCE_LIMIT: usize = 10;
 
@@ -31,21 +31,8 @@ struct OnlistRegionState {
 #[derive(Debug, Clone)]
 struct OnlistRegionLoad {
     source: String,
-    loaded_onlist: Option<LoadedOnlist>,
-    error: Option<String>,
-}
-
-fn onlist_error_source(spec_base: Option<&Path>, onlist: &seqspec::onlist::Onlist) -> String {
-    if onlist.urltype == "local" {
-        match seqspec::utils::local_onlist_locator(onlist) {
-            Ok(locator) => spec_base
-                .map(|base| base.join(Path::new(locator)).display().to_string())
-                .unwrap_or_else(|| locator.to_string()),
-            Err(err) => err,
-        }
-    } else {
-        onlist.url.clone()
-    }
+    source_entry_count: usize,
+    loaded_onlist: LoadedOnlist,
 }
 
 pub(crate) struct OnlistCollector {
@@ -70,9 +57,7 @@ pub fn run(args: &OnlistArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&loaded.input_check, &loaded.inputs));
+    report.results.push(input_check_result(&loaded.input_check));
     report
         .results
         .extend(collect_results(&loaded, args.common.n_reads)?);
@@ -99,29 +84,34 @@ impl OnlistCollector {
         input: &crate::context::ResolvedInput,
         remote_access: &crate::auth::RemoteAccess,
     ) -> Result<Self> {
+        let negative_strand = input.read.strand == "neg";
         let regions = filter_regions_by_sequence_type(input, "onlist");
         let loads = regions
             .iter()
             .map(|region| {
-                match load_onlist(input.spec_base.as_deref(), &region.region, remote_access) {
-                    Ok(loaded_onlist) => OnlistRegionLoad {
-                        source: loaded_onlist.source.clone(),
-                        loaded_onlist: Some(loaded_onlist),
-                        error: None,
-                    },
-                    Err(error) => OnlistRegionLoad {
-                        source: region
-                            .region
-                            .onlist
-                            .as_ref()
-                            .map(|onlist| onlist_error_source(input.spec_base.as_deref(), onlist))
-                            .unwrap_or_default(),
-                        loaded_onlist: None,
-                        error: Some(format!("{error:#}")),
-                    },
-                }
+                let loaded_onlist = load_onlist(
+                    input.spec_base.as_deref(),
+                    &region.region,
+                    remote_access,
+                )
+                .with_context(|| {
+                    format!(
+                        "cannot load onlist for region '{}'; validate the resource with `seqspec check`",
+                        region.region.region_id
+                    )
+                })?;
+                let source_entry_count = loaded_onlist.entries.len();
+                Ok(OnlistRegionLoad {
+                    source: loaded_onlist.source.clone(),
+                    source_entry_count,
+                    loaded_onlist: project_onlist_to_region(
+                        loaded_onlist,
+                        region,
+                        negative_strand,
+                    ),
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(Self {
             file_id: input.file_id(),
@@ -136,21 +126,21 @@ impl OnlistCollector {
 impl FastqCollector for OnlistCollector {
     type Output = Vec<AtomicResult>;
 
-    fn observe(&mut self, sequence: &str, _len: usize) -> Result<()> {
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        let sequence = record.sequence;
         for (idx, region) in self.regions.iter().enumerate() {
             match extract_region(sequence, region) {
                 Some(observed) => {
+                    let observed = observed.to_ascii_uppercase();
                     self.state[idx].covered_count += 1;
-                    if let Some(loaded_onlist) = self.loads[idx].loaded_onlist.as_ref() {
-                        if loaded_onlist.entries.contains(&observed) {
-                            self.state[idx].exact_onlist_count += 1;
-                        } else {
-                            self.state[idx].offlist_count += 1;
-                            *self.state[idx]
-                                .offlist_sequences
-                                .entry(observed)
-                                .or_insert(0) += 1;
-                        }
+                    if self.loads[idx].loaded_onlist.entries.contains(&observed) {
+                        self.state[idx].exact_onlist_count += 1;
+                    } else {
+                        self.state[idx].offlist_count += 1;
+                        *self.state[idx]
+                            .offlist_sequences
+                            .entry(observed)
+                            .or_insert(0) += 1;
                     }
                 }
                 None => {
@@ -223,7 +213,7 @@ fn build_onlist_result(
     let covered_fraction_id = result.observed_scalar(
         "covered_fraction",
         "Fraction of sampled reads that fully cover the expected region coordinates.",
-        crate::report::fraction(state.covered_count, sampled_count),
+        crate::report::fraction_or_none(state.covered_count, sampled_count),
         Some("fraction"),
     );
     let short_id = result.observed_scalar(
@@ -232,153 +222,165 @@ fn build_onlist_result(
         state.short_read_count,
         Some("count"),
     );
-    let status_id = result.observed_scalar(
-        "fetch_load_status",
-        "Whether the whitelist source was loaded successfully.",
-        if load.loaded_onlist.is_some() {
-            "loaded"
-        } else {
-            "error"
-        },
-        None,
-    );
     let onlist_size_id = result.observed_scalar(
         "onlist_entry_count",
         "Number of entries available in the loaded whitelist.",
-        load.loaded_onlist
-            .as_ref()
-            .map(|loaded_onlist| loaded_onlist.entries.len()),
+        load.source_entry_count,
+        Some("count"),
+    );
+    let projected_onlist_size_id = result.observed_scalar(
+        "projected_onlist_entry_count",
+        "Number of distinct whitelist sequences after projection to the observed region length.",
+        load.loaded_onlist.entries.len(),
         Some("count"),
     );
     let onlist_count_id = result.observed_scalar(
         "exact_onlist_count",
         "Number of covered reads whose extracted sequence is present in the whitelist.",
-        load.loaded_onlist
-            .as_ref()
-            .map(|_| state.exact_onlist_count),
+        state.exact_onlist_count,
         Some("count"),
     );
     let onlist_fraction_id = result.observed_scalar(
         "exact_onlist_fraction",
         "Fraction of covered reads whose extracted sequence is present in the whitelist.",
-        load.loaded_onlist
-            .as_ref()
-            .map(|_| crate::report::fraction(state.exact_onlist_count, state.covered_count)),
+        crate::report::fraction_or_none(state.exact_onlist_count, state.covered_count),
         Some("fraction"),
     );
     let offlist_count_id = result.observed_scalar(
         "offlist_count",
         "Number of covered reads whose extracted sequence is absent from the whitelist.",
-        load.loaded_onlist.as_ref().map(|_| state.offlist_count),
+        state.offlist_count,
         Some("count"),
     );
     let offlist_sequences_id = result.observed_records(
         "top_offlist_sequences",
         "Most frequent offlist sequences observed for this region.",
-        if load.loaded_onlist.is_some() {
-            top_sequences(&state.offlist_sequences, TOP_SEQUENCE_LIMIT)
-        } else {
-            Vec::new()
-        },
+        top_sequences(&state.offlist_sequences, TOP_SEQUENCE_LIMIT),
     );
 
-    if let Some(error) = &load.error {
+    let expected_ids = vec![source_id, region_id];
+    let observed_ids = vec![
+        sampled_id,
+        covered_id,
+        covered_fraction_id,
+        short_id,
+        onlist_size_id,
+        projected_onlist_size_id,
+        onlist_count_id,
+        onlist_fraction_id,
+        offlist_count_id,
+        offlist_sequences_id,
+    ];
+
+    if sampled_count == 0 {
         result.assessment(
-            AssessmentType::Error,
-            "missing_onlist_resource",
-            format!("The whitelist source could not be loaded: {}", error),
-            vec![source_id, region_id],
-            vec![
-                sampled_id,
-                covered_id,
-                covered_fraction_id,
-                short_id,
-                status_id,
-                onlist_size_id,
-                onlist_count_id,
-                onlist_fraction_id,
-                offlist_count_id,
-                offlist_sequences_id,
-            ],
+            AssessmentType::Warning,
+            "no_reads_observed",
+            "No FASTQ records were observed; whitelist membership could not be checked.",
+            expected_ids,
+            observed_ids,
+        );
+    } else if state.covered_count == 0 {
+        result.assessment(
+            AssessmentType::Warning,
+            "region_not_covered",
+            "No sampled read covers this onlist region; whitelist membership could not be checked.",
+            expected_ids,
+            observed_ids,
         );
     } else if state.offlist_count == 0 {
         result.assessment(
             AssessmentType::Pass,
             "all_sequences_onlist",
             "All covered sequences are present in the whitelist.",
-            vec![source_id, region_id],
-            vec![
-                sampled_id,
-                covered_id,
-                covered_fraction_id,
-                short_id,
-                status_id,
-                onlist_size_id,
-                onlist_count_id,
-                onlist_fraction_id,
-                offlist_count_id,
-                offlist_sequences_id,
-            ],
+            expected_ids,
+            observed_ids,
         );
     } else {
         result.assessment(
             AssessmentType::Warning,
             "offlist_sequences_detected",
             "Some covered sequences are absent from the whitelist.",
-            vec![source_id, region_id],
-            vec![
-                sampled_id,
-                covered_id,
-                covered_fraction_id,
-                short_id,
-                status_id,
-                onlist_size_id,
-                onlist_count_id,
-                onlist_fraction_id,
-                offlist_count_id,
-                offlist_sequences_id,
-            ],
+            expected_ids,
+            observed_ids,
         );
     }
 
     result.build()
 }
 
+fn project_onlist_to_region(
+    mut loaded_onlist: LoadedOnlist,
+    region: &seqspec::region::RegionCoordinate,
+    negative_strand: bool,
+) -> LoadedOnlist {
+    let projected_len = usize::try_from(region.stop - region.start).unwrap_or_default();
+    loaded_onlist.entries = loaded_onlist
+        .entries
+        .into_iter()
+        .filter_map(|entry| project_sequence_to_read(&entry, projected_len, negative_strand))
+        .collect();
+    loaded_onlist
+}
+
 #[cfg(test)]
 mod tests {
-    use super::onlist_error_source;
-    use seqspec::onlist::Onlist;
-    use std::path::Path;
+    use super::project_onlist_to_region;
+    use crate::context::LoadedOnlist;
+    use seqspec::region::{Region, RegionCoordinate};
+    use std::collections::HashSet;
 
     #[test]
-    fn test_onlist_error_source_prefers_local_url() {
-        let onlist = Onlist::new(
-            "ol".to_string(),
-            "display.txt".to_string(),
-            "txt".to_string(),
-            0,
-            "nested/whitelist.txt".to_string(),
-            "local".to_string(),
-            String::new(),
+    fn test_project_onlist_uses_prefix_for_partial_region() {
+        let region = Region::new(
+            "barcode".to_string(),
+            "barcode".to_string(),
+            "Barcode".to_string(),
+            "onlist".to_string(),
+            "NN".to_string(),
+            2,
+            2,
+            None,
+            vec![],
         );
+        let coordinate = RegionCoordinate::new(region, 0, 1);
+        let loaded = LoadedOnlist {
+            source: "barcodes.txt".to_string(),
+            entries: HashSet::from(["AA".to_string(), "AC".to_string(), "TG".to_string()]),
+        };
 
-        let source = onlist_error_source(Some(Path::new("/tmp/spec-root")), &onlist);
-        assert_eq!(source, "/tmp/spec-root/nested/whitelist.txt");
+        let projected = project_onlist_to_region(loaded, &coordinate, false);
+
+        assert_eq!(
+            projected.entries,
+            HashSet::from(["A".to_string(), "T".to_string()])
+        );
     }
 
     #[test]
-    fn test_onlist_error_source_reports_empty_local_url() {
-        let onlist = Onlist::new(
-            "ol".to_string(),
-            "display.txt".to_string(),
-            "txt".to_string(),
-            0,
-            String::new(),
-            "local".to_string(),
-            String::new(),
+    fn test_project_onlist_reverse_complements_suffix_on_negative_strand() {
+        let region = Region::new(
+            "barcode".to_string(),
+            "barcode".to_string(),
+            "Barcode".to_string(),
+            "onlist".to_string(),
+            "NNNN".to_string(),
+            4,
+            4,
+            None,
+            vec![],
         );
+        let coordinate = RegionCoordinate::new(region, 0, 2);
+        let loaded = LoadedOnlist {
+            source: "barcodes.txt".to_string(),
+            entries: HashSet::from(["AAGT".to_string(), "CCCC".to_string()]),
+        };
 
-        let source = onlist_error_source(Some(Path::new("/tmp/spec-root")), &onlist);
-        assert_eq!(source, "local onlist 'display.txt' has empty url");
+        let projected = project_onlist_to_region(loaded, &coordinate, true);
+
+        assert_eq!(
+            projected.entries,
+            HashSet::from(["AC".to_string(), "GG".to_string()])
+        );
     }
 }

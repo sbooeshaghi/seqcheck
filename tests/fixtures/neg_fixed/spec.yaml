@@ -3,7 +3,7 @@ assay_id: neg-fixed
 name: Negative Strand Fixed Fixture
 doi: https://doi.org/10.0000/neg-fixed
 date: 2026-03-20
-description: Fixture that requires reverse-complement matching for fixed regions
+description: Fixture that verifies negative-strand region ordering and sequence orientation
 modalities:
   - rna
 lib_struct: ""

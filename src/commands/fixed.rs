@@ -3,12 +3,13 @@ use crate::report::{
     input_check_result, top_sequences, write_report, AssessmentType, AtomicResult, Report,
     ResultBuilder,
 };
-use crate::scan::{extract_region, run_collector, FastqCollector};
+use crate::scan::{extract_region, run_collector, FastqCollector, FastqRecord};
 use crate::sequence::{
-    complement_sequence, find_all_exact_hits, reverse_complement_sequence, reverse_sequence,
+    complement_sequence, find_all_exact_hits, project_library_sequence,
+    reverse_complement_sequence, reverse_sequence,
 };
 use crate::CommonMetricArgs;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::collections::{BTreeMap, HashMap};
 
 const TOP_SEQUENCE_LIMIT: usize = 10;
@@ -42,9 +43,9 @@ struct FixedRegionState {
 pub(crate) struct FixedCollector {
     file_id: String,
     read_id: String,
-    primary_orientation: ExpectedOrientation,
     fixed_regions: Vec<seqspec::region::RegionCoordinate>,
     expected_sequences: Vec<ExpectedSequences>,
+    negative_strand: bool,
     state: Vec<FixedRegionState>,
 }
 
@@ -62,9 +63,7 @@ pub fn run(args: &FixedArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&loaded.input_check, &loaded.inputs));
+    report.results.push(input_check_result(&loaded.input_check));
     report
         .results
         .extend(collect_results(&loaded, args.common.n_reads)?);
@@ -76,45 +75,51 @@ pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<Atom
     let mut results = Vec::new();
 
     for input in &loaded.inputs {
-        results.extend(run_collector(input, n_reads, FixedCollector::new(input))?);
+        results.extend(run_collector(input, n_reads, FixedCollector::new(input)?)?);
     }
 
     Ok(results)
 }
 
 impl FixedCollector {
-    pub(crate) fn new(input: &crate::context::ResolvedInput) -> Self {
-        let primary_orientation = if input.read.strand == "neg" {
-            ExpectedOrientation::ReverseComplement
-        } else {
-            ExpectedOrientation::Forward
-        };
+    pub(crate) fn new(input: &crate::context::ResolvedInput) -> Result<Self> {
+        let negative_strand = input.read.strand == "neg";
         let fixed_regions = filter_regions_by_sequence_type(input, "fixed");
         let expected_sequences = fixed_regions
             .iter()
-            .map(|region| expected_sequences(&region.region.sequence))
-            .collect::<Vec<_>>();
+            .map(|region| {
+                projected_fixed_sequence(region, negative_strand)
+                    .map(|sequence| expected_sequences(&sequence))
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "fixed region '{}' has a declared sequence shorter than its projected span",
+                            region.region.region_id
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let state_len = expected_sequences.len();
 
-        Self {
+        Ok(Self {
             file_id: input.file_id(),
             read_id: input.read.read_id.clone(),
-            primary_orientation,
             fixed_regions,
             expected_sequences,
+            negative_strand,
             state: vec![FixedRegionState::default(); state_len],
-        }
+        })
     }
 }
 
 impl FastqCollector for FixedCollector {
     type Output = Vec<AtomicResult>;
 
-    fn observe(&mut self, sequence: &str, _len: usize) -> Result<()> {
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        let sequence = record.sequence.to_ascii_uppercase();
         for (idx, region) in self.fixed_regions.iter().enumerate() {
             let expected = &self.expected_sequences[idx];
-            let primary_expected = self.primary_orientation.sequence(expected);
-            let hits = find_all_exact_hits(sequence, primary_expected);
+            let primary_expected = expected.primary(self.negative_strand);
+            let hits = find_all_exact_hits(&sequence, primary_expected);
             if hits.is_empty() {
                 self.state[idx].absent_count += 1;
             } else {
@@ -127,7 +132,7 @@ impl FastqCollector for FixedCollector {
                 }
             }
 
-            match extract_region(sequence, region) {
+            match extract_region(&sequence, region) {
                 Some(observed) => {
                     self.state[idx].covered_count += 1;
                     update_orientation_counts(
@@ -136,7 +141,7 @@ impl FastqCollector for FixedCollector {
                         expected,
                     );
 
-                    if observed == primary_expected {
+                    if observed == *primary_expected {
                         self.state[idx].exact_match_count += 1;
                     } else {
                         *self.state[idx].mismatches.entry(observed).or_insert(0) += 1;
@@ -159,7 +164,7 @@ impl FastqCollector for FixedCollector {
                 sampled_count,
                 region,
                 &self.expected_sequences[idx],
-                self.primary_orientation,
+                self.negative_strand,
                 &self.state[idx],
             ));
         }
@@ -172,8 +177,8 @@ fn build_fixed_region_result(
     read_id: &str,
     sampled_count: usize,
     region: &seqspec::region::RegionCoordinate,
-    _expected: &ExpectedSequences,
-    primary_orientation: ExpectedOrientation,
+    expected: &ExpectedSequences,
+    negative_strand: bool,
     state: &FixedRegionState,
 ) -> crate::report::AtomicResult {
     let mut result = ResultBuilder::new(
@@ -185,8 +190,8 @@ fn build_fixed_region_result(
 
     let expected_sequence_id = result.expected_scalar(
         "expected_sequence",
-        "Expected fixed sequence for this region from the seqspec.",
-        region.region.sequence.clone(),
+        "Expected fixed sequence within the projected region coordinates.",
+        expected.primary(negative_strand),
         Some("bases"),
     );
     let expected_coordinates_id = result.expected_records(
@@ -199,10 +204,14 @@ fn build_fixed_region_result(
             "name": region.region.name
         })],
     );
-    let primary_orientation_label = primary_orientation.label();
+    let primary_orientation_label = if negative_strand {
+        "reverse_complement"
+    } else {
+        "forward"
+    };
     let primary_orientation_id = result.expected_scalar(
         "primary_orientation",
-        "Primary biological orientation used for exact matching on this read.",
+        "Orientation of the seqspec sequence expected in the FASTQ read.",
         primary_orientation_label,
         None,
     );
@@ -221,7 +230,7 @@ fn build_fixed_region_result(
     let covered_fraction_id = result.observed_scalar(
         "covered_fraction",
         "Fraction of sampled reads that fully cover the expected region coordinates.",
-        crate::report::fraction(state.covered_count, sampled_count),
+        crate::report::fraction_or_none(state.covered_count, sampled_count),
         Some("fraction"),
     );
     let short_id = result.observed_scalar(
@@ -239,7 +248,7 @@ fn build_fixed_region_result(
     let exact_fraction_id = result.observed_scalar(
         "exact_match_fraction",
         "Fraction of covered reads whose extracted sequence exactly matches the expected motif in the primary orientation.",
-        crate::report::fraction(state.exact_match_count, state.covered_count),
+        crate::report::fraction_or_none(state.exact_match_count, state.covered_count),
         Some("fraction"),
     );
     let orientation_id = result.observed_records(
@@ -263,7 +272,7 @@ fn build_fixed_region_result(
     );
     let absent_id = result.observed_scalar(
         "absent_count",
-        "Number of sampled reads with no exact motif hit anywhere in the read.",
+        "Number of sampled reads with no exact primary-orientation motif hit anywhere in the read.",
         state.absent_count,
         Some("count"),
     );
@@ -279,9 +288,25 @@ fn build_fixed_region_result(
         top_sequences(&state.mismatches, TOP_SEQUENCE_LIMIT),
     );
 
-    let (assessment_type, assessment_code, description) = if state.exact_match_count
-        == state.covered_count
-    {
+    let (assessment_type, assessment_code, description) = if sampled_count == 0 {
+        (
+            AssessmentType::Warning,
+            "no_reads_observed",
+            format!(
+                "No FASTQ records were observed; fixed region '{}' could not be checked.",
+                region.region.region_id
+            ),
+        )
+    } else if state.covered_count == 0 {
+        (
+            AssessmentType::Warning,
+            "region_not_covered",
+            format!(
+                "No sampled read covers fixed region '{}'.",
+                region.region.region_id
+            ),
+        )
+    } else if state.exact_match_count == state.covered_count {
         (
             AssessmentType::Pass,
             "fixed_exact_match_complete",
@@ -295,7 +320,7 @@ fn build_fixed_region_result(
             AssessmentType::Interpretation,
             "fixed_exact_match_partial",
             format!(
-                "Fixed region '{}' matches exactly in some covered reads, with the dominant orientation '{}'.",
+                "Some covered reads exactly match fixed region '{}' in the expected '{}' orientation.",
                 region.region.region_id, primary_orientation_label
             ),
         )
@@ -344,28 +369,6 @@ struct ExpectedSequences {
     reverse_complement: String,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ExpectedOrientation {
-    Forward,
-    ReverseComplement,
-}
-
-impl ExpectedOrientation {
-    fn sequence<'a>(&self, expected: &'a ExpectedSequences) -> &'a str {
-        match self {
-            ExpectedOrientation::Forward => &expected.forward,
-            ExpectedOrientation::ReverseComplement => &expected.reverse_complement,
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            ExpectedOrientation::Forward => "forward",
-            ExpectedOrientation::ReverseComplement => "reverse_complement",
-        }
-    }
-}
-
 fn expected_sequences(sequence: &str) -> ExpectedSequences {
     ExpectedSequences {
         forward: sequence.to_string(),
@@ -373,6 +376,24 @@ fn expected_sequences(sequence: &str) -> ExpectedSequences {
         complement: complement_sequence(sequence),
         reverse_complement: reverse_complement_sequence(sequence),
     }
+}
+
+impl ExpectedSequences {
+    fn primary(&self, negative_strand: bool) -> &str {
+        if negative_strand {
+            &self.reverse_complement
+        } else {
+            &self.forward
+        }
+    }
+}
+
+fn projected_fixed_sequence(
+    region: &seqspec::region::RegionCoordinate,
+    negative_strand: bool,
+) -> Option<String> {
+    let projected_len = usize::try_from(region.stop - region.start).ok()?;
+    project_library_sequence(&region.region.sequence, projected_len, negative_strand)
 }
 
 fn update_orientation_counts(

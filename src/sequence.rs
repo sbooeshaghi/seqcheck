@@ -10,6 +10,46 @@ pub fn reverse_complement_sequence(sequence: &str) -> String {
     reverse_sequence(&complement_sequence(sequence))
 }
 
+pub fn is_concrete_dna(sequence: &str) -> bool {
+    !sequence.is_empty()
+        && sequence
+            .bytes()
+            .all(|base| matches!(base, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'))
+}
+
+pub fn project_library_sequence(
+    sequence: &str,
+    projected_len: usize,
+    negative_strand: bool,
+) -> Option<String> {
+    let sequence = sequence.to_ascii_uppercase();
+    if projected_len > sequence.len() {
+        return None;
+    }
+
+    let start = if negative_strand {
+        sequence.len() - projected_len
+    } else {
+        0
+    };
+    sequence
+        .get(start..start + projected_len)
+        .map(str::to_string)
+}
+
+pub fn project_sequence_to_read(
+    sequence: &str,
+    projected_len: usize,
+    negative_strand: bool,
+) -> Option<String> {
+    let projected = project_library_sequence(sequence, projected_len, negative_strand)?;
+    if negative_strand {
+        Some(reverse_complement_sequence(&projected))
+    } else {
+        Some(projected)
+    }
+}
+
 pub fn find_all_exact_hits(sequence: &str, pattern: &str) -> Vec<usize> {
     if pattern.is_empty() || pattern.len() > sequence.len() {
         return Vec::new();
@@ -44,5 +84,32 @@ mod tests {
     fn test_find_all_exact_hits_returns_overlapping_hits() {
         let hits = find_all_exact_hits("AAAA", "AA");
         assert_eq!(hits, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn test_concrete_dna_requires_nonempty_acgt_sequence() {
+        assert!(is_concrete_dna("ACGTacgt"));
+        assert!(!is_concrete_dna("ACNT"));
+        assert!(!is_concrete_dna(""));
+    }
+
+    #[test]
+    fn test_project_sequence_uses_prefix_on_positive_strand() {
+        assert_eq!(
+            project_sequence_to_read("AAGT", 2, false),
+            Some("AA".to_string())
+        );
+    }
+
+    #[test]
+    fn test_project_sequence_reverse_complements_suffix_on_negative_strand() {
+        assert_eq!(
+            project_sequence_to_read("AAGT", 2, true),
+            Some("AC".to_string())
+        );
+        assert_eq!(
+            project_sequence_to_read("AAGT", 4, true),
+            Some("ACTT".to_string())
+        );
     }
 }

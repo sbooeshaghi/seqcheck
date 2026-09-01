@@ -2,30 +2,18 @@ use crate::context::{load_resolved_inputs, ExpectedRegion, LoadedInputs};
 use crate::report::{
     input_check_result, write_report, AssessmentType, AtomicResult, Report, ResultBuilder,
 };
-use crate::scan::{is_region_covered, run_collector, FastqCollector};
+use crate::scan::{is_region_covered, run_collector, FastqCollector, FastqRecord};
 use crate::CommonMetricArgs;
 use anyhow::Result;
 use seqspec::models::region_type::RegionTypeValue;
-use std::collections::{BTreeMap, BTreeSet};
-
-const SHARED_REGION_TERMS: &[&str] = &[
-    "RGN:partition:cell",
-    "RGN:partition:molecule",
-    "RGN:measure:transcript",
-    "RGN:measure:genome",
-    "RGN:measure:protein_feature",
-    "RGN:measure:reporter",
-    "RGN:measure:guide",
-];
 
 #[derive(Debug, clap::Args)]
 pub struct CoverageArgs {
     #[command(flatten)]
     pub common: CommonMetricArgs,
 }
-
 #[derive(Debug, Clone)]
-pub(crate) struct CoverageRegionSummary {
+struct CoverageRegionSummary {
     region_id: String,
     name: String,
     region_type: RegionTypeValue,
@@ -33,17 +21,17 @@ pub(crate) struct CoverageRegionSummary {
     start: usize,
     stop: usize,
     covered_count: usize,
-    covered_fraction: f64,
+    covered_fraction: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CoverageFileSummary {
+struct CoverageFileSummary {
     file_id: String,
     read_id: String,
     expected_regions: Vec<ExpectedRegion>,
     sampled_count: usize,
     full_read_coverage_count: usize,
-    full_read_coverage_fraction: f64,
+    full_read_coverage_fraction: Option<f64>,
     regions: Vec<CoverageRegionSummary>,
 }
 
@@ -62,11 +50,6 @@ pub(crate) struct CoverageCollector {
     state: CoverageState,
 }
 
-pub(crate) struct CoverageCollectorOutput {
-    pub(crate) results: Vec<AtomicResult>,
-    pub(crate) summary: CoverageFileSummary,
-}
-
 pub fn run(args: &CoverageArgs) -> Result<()> {
     let loaded = load_resolved_inputs(
         &args.common.spec,
@@ -81,9 +64,7 @@ pub fn run(args: &CoverageArgs) -> Result<()> {
         &args.common.modality,
         args.common.n_reads,
     );
-    report
-        .results
-        .push(input_check_result(&loaded.input_check, &loaded.inputs));
+    report.results.push(input_check_result(&loaded.input_check));
     report
         .results
         .extend(collect_results(&loaded, args.common.n_reads)?);
@@ -93,15 +74,15 @@ pub fn run(args: &CoverageArgs) -> Result<()> {
 
 pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<AtomicResult>> {
     let mut results = Vec::new();
-    let mut summaries = Vec::new();
 
     for input in &loaded.inputs {
-        let output = run_collector(input, n_reads, CoverageCollector::new(input))?;
-        results.extend(output.results);
-        summaries.push(output.summary);
+        results.extend(run_collector(
+            input,
+            n_reads,
+            CoverageCollector::new(input),
+        )?);
     }
 
-    results.extend(build_overlap_results(&summaries));
     Ok(results)
 }
 
@@ -122,9 +103,10 @@ impl CoverageCollector {
 }
 
 impl FastqCollector for CoverageCollector {
-    type Output = CoverageCollectorOutput;
+    type Output = Vec<AtomicResult>;
 
-    fn observe(&mut self, _sequence: &str, len: usize) -> Result<()> {
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        let len = record.len();
         if len >= self.expected_stop {
             self.state.full_read_coverage_count += 1;
         }
@@ -138,7 +120,7 @@ impl FastqCollector for CoverageCollector {
         Ok(())
     }
 
-    fn finish(self, sampled_count: usize) -> CoverageCollectorOutput {
+    fn finish(self, sampled_count: usize) -> Vec<AtomicResult> {
         let regions = self
             .coordinates
             .iter()
@@ -151,7 +133,7 @@ impl FastqCollector for CoverageCollector {
                 start: usize::try_from(region.start).unwrap_or_default(),
                 stop: usize::try_from(region.stop).unwrap_or_default(),
                 covered_count: self.state.region_counts[idx],
-                covered_fraction: crate::report::fraction(
+                covered_fraction: crate::report::fraction_or_none(
                     self.state.region_counts[idx],
                     sampled_count,
                 ),
@@ -164,7 +146,7 @@ impl FastqCollector for CoverageCollector {
             expected_regions: self.expected_regions,
             sampled_count,
             full_read_coverage_count: self.state.full_read_coverage_count,
-            full_read_coverage_fraction: crate::report::fraction(
+            full_read_coverage_fraction: crate::report::fraction_or_none(
                 self.state.full_read_coverage_count,
                 sampled_count,
             ),
@@ -176,7 +158,7 @@ impl FastqCollector for CoverageCollector {
             results.push(build_region_coverage_result(&summary, region));
         }
 
-        CoverageCollectorOutput { results, summary }
+        results
     }
 }
 
@@ -225,20 +207,30 @@ fn build_file_coverage_result(summary: &CoverageFileSummary) -> crate::report::A
         Some("fraction"),
     );
 
-    let assessment_type = if summary.full_read_coverage_count == summary.sampled_count {
-        AssessmentType::Pass
+    let (assessment_type, assessment_code, description) = if summary.sampled_count == 0 {
+        (
+            AssessmentType::Warning,
+            "no_reads_observed",
+            "No FASTQ records were observed; full-read coverage could not be checked.",
+        )
+    } else if summary.full_read_coverage_count == summary.sampled_count {
+        (
+            AssessmentType::Pass,
+            "full_read_coverage_complete",
+            "All sampled reads fully cover the projected read geometry.",
+        )
+    } else if summary.full_read_coverage_count == 0 {
+        (
+            AssessmentType::Warning,
+            "full_read_not_covered",
+            "No sampled read fully covers the projected read geometry.",
+        )
     } else {
-        AssessmentType::Warning
-    };
-    let assessment_code = if summary.full_read_coverage_count == summary.sampled_count {
-        "full_read_coverage_complete"
-    } else {
-        "full_read_coverage_partial"
-    };
-    let description = if summary.full_read_coverage_count == summary.sampled_count {
-        "All sampled reads fully cover the projected read geometry."
-    } else {
-        "Some sampled reads are shorter than the projected read geometry."
+        (
+            AssessmentType::Warning,
+            "full_read_coverage_partial",
+            "Some sampled reads are shorter than the projected read geometry.",
+        )
     };
     result.assessment(
         assessment_type,
@@ -293,22 +285,35 @@ fn build_region_coverage_result(
         Some("fraction"),
     );
 
-    let assessment_type = if region.covered_count == summary.sampled_count {
-        AssessmentType::Pass
+    let (assessment_type, assessment_code, description) = if summary.sampled_count == 0 {
+        (
+            AssessmentType::Warning,
+            "no_reads_observed",
+            format!(
+                "No FASTQ records were observed; coverage of region '{}' could not be checked.",
+                region.region_id
+            ),
+        )
+    } else if region.covered_count == summary.sampled_count {
+        (
+            AssessmentType::Pass,
+            "region_coverage_complete",
+            format!("All sampled reads cover region '{}'.", region.region_id),
+        )
+    } else if region.covered_count == 0 {
+        (
+            AssessmentType::Warning,
+            "region_not_covered",
+            format!("No sampled read covers region '{}'.", region.region_id),
+        )
     } else {
-        AssessmentType::Warning
-    };
-    let assessment_code = if region.covered_count == summary.sampled_count {
-        "region_coverage_complete"
-    } else {
-        "region_coverage_partial"
-    };
-    let description = if region.covered_count == summary.sampled_count {
-        format!("All sampled reads cover region '{}'.", region.region_id)
-    } else {
-        format!(
-            "Some sampled reads do not extend far enough to cover region '{}'.",
-            region.region_id
+        (
+            AssessmentType::Warning,
+            "region_coverage_partial",
+            format!(
+                "Some sampled reads do not extend far enough to cover region '{}'.",
+                region.region_id
+            ),
         )
     };
     result.assessment(
@@ -320,230 +325,4 @@ fn build_region_coverage_result(
     );
 
     result.build()
-}
-
-pub(crate) fn build_overlap_results(
-    summaries: &[CoverageFileSummary],
-) -> Vec<crate::report::AtomicResult> {
-    let mut by_region_id: BTreeMap<String, Vec<OverlapProjection>> = BTreeMap::new();
-    let mut by_region_type: BTreeMap<String, Vec<OverlapProjection>> = BTreeMap::new();
-
-    for summary in summaries {
-        for region in &summary.regions {
-            let projection = OverlapProjection {
-                file_id: summary.file_id.clone(),
-                read_id: summary.read_id.clone(),
-                region_id: region.region_id.clone(),
-                region_type: region.region_type.clone(),
-                start: region.start,
-                stop: region.stop,
-                covered_count: region.covered_count,
-                covered_fraction: region.covered_fraction,
-            };
-            by_region_id
-                .entry(region.region_id.clone())
-                .or_default()
-                .push(projection.clone());
-            for term in SHARED_REGION_TERMS {
-                if region.region_type.has_term(term) {
-                    by_region_type
-                        .entry((*term).to_string())
-                        .or_default()
-                        .push(projection.clone());
-                }
-            }
-        }
-    }
-
-    let mut results = Vec::new();
-
-    for (region_id, projections) in by_region_id {
-        if spans_multiple_reads(&projections) {
-            results.push(build_region_id_overlap_result(&region_id, &projections));
-        }
-    }
-
-    for (region_type, projections) in by_region_type {
-        if spans_multiple_reads(&projections) {
-            results.push(build_region_type_overlap_result(&region_type, &projections));
-        }
-    }
-
-    results
-}
-
-#[derive(Debug, Clone)]
-struct OverlapProjection {
-    file_id: String,
-    read_id: String,
-    region_id: String,
-    region_type: RegionTypeValue,
-    start: usize,
-    stop: usize,
-    covered_count: usize,
-    covered_fraction: f64,
-}
-
-fn spans_multiple_reads(projections: &[OverlapProjection]) -> bool {
-    projections
-        .iter()
-        .map(|projection| projection.read_id.as_str())
-        .collect::<BTreeSet<_>>()
-        .len()
-        > 1
-}
-
-fn build_region_id_overlap_result(
-    region_id: &str,
-    projections: &[OverlapProjection],
-) -> crate::report::AtomicResult {
-    let mut result = ResultBuilder::new(
-        "coverage",
-        projections
-            .iter()
-            .map(|projection| projection.file_id.clone())
-            .collect(),
-        projections
-            .iter()
-            .map(|projection| projection.read_id.clone())
-            .collect(),
-        vec![region_id.to_string()],
-    );
-    let expected_id = result.expected_records(
-        "projected_coordinates_by_read",
-        "Projected coordinates for this shared region across matched reads.",
-        projections
-            .iter()
-            .map(|projection| {
-                serde_json::json!({
-                    "file_id": projection.file_id,
-                    "read_id": projection.read_id,
-                    "region_id": projection.region_id,
-                    "start": projection.start,
-                    "stop": projection.stop
-                })
-            })
-            .collect::<Vec<_>>(),
-    );
-    let observed_id = result.observed_records(
-        "covered_counts_by_read",
-        "Observed coverage counts for this shared region across matched reads.",
-        projections
-            .iter()
-            .map(|projection| {
-                serde_json::json!({
-                    "file_id": projection.file_id,
-                    "read_id": projection.read_id,
-                    "covered_count": projection.covered_count,
-                    "covered_fraction": projection.covered_fraction
-                })
-            })
-            .collect::<Vec<_>>(),
-    );
-    result.assessment(
-        AssessmentType::Interpretation,
-        "shared_region_id_visible_in_multiple_reads",
-        format!(
-            "Region '{}' is visible in multiple reads. This can reflect intended paired-end overlap or a read-geometry mismatch when observed reads extend farther than expected.",
-            region_id
-        ),
-        vec![expected_id],
-        vec![observed_id],
-    );
-    result.build()
-}
-
-fn build_region_type_overlap_result(
-    region_type: &str,
-    projections: &[OverlapProjection],
-) -> crate::report::AtomicResult {
-    let mut result = ResultBuilder::new(
-        "coverage",
-        projections
-            .iter()
-            .map(|projection| projection.file_id.clone())
-            .collect(),
-        projections
-            .iter()
-            .map(|projection| projection.read_id.clone())
-            .collect(),
-        Vec::new(),
-    );
-    let expected_id = result.expected_records(
-        "projected_coordinates_by_read",
-        "Projected coordinates for this shared biological region type across matched reads.",
-        projections
-            .iter()
-            .map(|projection| {
-                serde_json::json!({
-                    "file_id": projection.file_id,
-                    "read_id": projection.read_id,
-                    "region_id": projection.region_id,
-                    "region_type": projection.region_type,
-                    "start": projection.start,
-                    "stop": projection.stop
-                })
-            })
-            .collect::<Vec<_>>(),
-    );
-    let region_type_id = result.expected_scalar(
-        "shared_region_type_term",
-        "Canonical region ontology term used to group these projections.",
-        region_type,
-        None,
-    );
-    let observed_id = result.observed_records(
-        "covered_counts_by_read",
-        "Observed coverage counts for this shared biological region type across matched reads.",
-        projections
-            .iter()
-            .map(|projection| {
-                serde_json::json!({
-                    "file_id": projection.file_id,
-                    "read_id": projection.read_id,
-                    "region_id": projection.region_id,
-                    "covered_count": projection.covered_count,
-                    "covered_fraction": projection.covered_fraction
-                })
-            })
-            .collect::<Vec<_>>(),
-    );
-    result.assessment(
-        AssessmentType::Interpretation,
-        "shared_region_type_visible_in_multiple_reads",
-        format!(
-            "Region type '{}' is visible in multiple reads. This can reflect intended paired-end overlap or a read-geometry mismatch when observed reads extend farther than expected.",
-            region_type
-        ),
-        vec![expected_id, region_type_id],
-        vec![observed_id],
-    );
-    result.build()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn projection(read_id: &str, region_id: &str) -> OverlapProjection {
-        OverlapProjection {
-            file_id: format!("{read_id}.fastq"),
-            read_id: read_id.to_string(),
-            region_id: region_id.to_string(),
-            region_type: RegionTypeValue::from("barcode"),
-            start: 0,
-            stop: 4,
-            covered_count: 1,
-            covered_fraction: 1.0,
-        }
-    }
-
-    #[test]
-    fn test_spans_multiple_reads_requires_distinct_read_ids() {
-        let same_read = vec![projection("R1", "barcode_a"), projection("R1", "barcode_b")];
-        let distinct_reads = vec![projection("R1", "barcode"), projection("R2", "barcode")];
-
-        assert!(!spans_multiple_reads(&same_read));
-        assert!(spans_multiple_reads(&distinct_reads));
-    }
 }
