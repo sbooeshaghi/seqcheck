@@ -1,8 +1,8 @@
-use crate::context::{load_resolved_inputs, LoadedInputs, ResolvedInput};
+use crate::context::{LoadedInputs, ResolvedInput};
 use crate::report::{
-    fraction_or_none, input_check_result, write_report, AssessmentType, AtomicResult, Report,
-    ResultBuilder,
+    fraction_or_none, input_check_result, AssessmentType, AtomicResult, Report, ResultBuilder,
 };
+use crate::scan::normalize_record_name;
 use crate::scan::{next_owned_fastq_record, open_fastq, OwnedFastqRecord};
 use crate::CommonMetricArgs;
 use anyhow::{bail, Context, Result};
@@ -24,6 +24,7 @@ pub struct OverlapPolicyArgs {
     #[arg(
         long,
         default_value_t = 0.01,
+        value_parser = crate::parse_fraction,
         help = "Largest allowed mismatch fraction across a shared region or at one region position",
         value_name = "FRACTION"
     )]
@@ -32,6 +33,7 @@ pub struct OverlapPolicyArgs {
     #[arg(
         long,
         default_value_t = 0.9,
+        value_parser = crate::parse_fraction,
         help = "Smallest required comparable fraction across a shared region and at each position",
         value_name = "FRACTION"
     )]
@@ -130,28 +132,22 @@ pub fn run(args: &OverlapArgs) -> Result<()> {
         args.policy.maximum_overlap_mismatch_fraction,
         args.policy.minimum_overlap_comparable_fraction,
     )?;
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
     let mut report = Report::new(
         "overlap",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
     report.results.extend(collect_results(
         &loaded,
-        &args.common.modality,
-        args.common.n_reads,
+        &args.common.input.modality,
+        args.common.input.n_reads,
         policy,
     )?);
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }
 
 pub(crate) fn collect_results(
@@ -543,18 +539,18 @@ fn check_input_pair(
     let mut right_records = open_fastq(right)?;
     let limit = if n_reads == 0 { usize::MAX } else { n_reads };
     let mut paired_record_count = 0usize;
-    let mut record_count_consistent = None;
+    let mut record_count_consistent = left
+        .sample
+        .as_ref()
+        .zip(right.sample.as_ref())
+        .map(|(a, b)| a.streamed_records == b.streamed_records);
 
     while paired_record_count < limit {
         let record_index = paired_record_count + 1;
-        let left_record = match left_records.as_mut() {
-            Some(records) => next_owned_fastq_record(records, &left.input_source, record_index)?,
-            None => None,
-        };
-        let right_record = match right_records.as_mut() {
-            Some(records) => next_owned_fastq_record(records, &right.input_source, record_index)?,
-            None => None,
-        };
+        let left_record =
+            next_owned_fastq_record(&mut left_records, &left.input_source, record_index)?;
+        let right_record =
+            next_owned_fastq_record(&mut right_records, &right.input_source, record_index)?;
 
         let (left_record, right_record) = match (left_record, right_record) {
             (Some(left_record), Some(right_record)) => (left_record, right_record),
@@ -601,12 +597,6 @@ fn ensure_paired_names(
         );
     }
     Ok(())
-}
-
-fn normalize_record_name(name: &str) -> &str {
-    name.strip_suffix("/1")
-        .or_else(|| name.strip_suffix("/2"))
-        .unwrap_or(name)
 }
 
 fn observe_region(
@@ -773,6 +763,10 @@ fn build_result(
         })
         .collect::<Vec<_>>();
     let maximum_position_mismatch_fraction = position_agreement
+        .iter()
+        .filter_map(|position| position.mismatch_fraction)
+        .reduce(f64::max);
+    let supported_position_mismatch_fraction = position_agreement
         .iter()
         .filter(|position| {
             position
@@ -964,7 +958,7 @@ fn build_result(
     );
     let pairing_id = result.observed_scalar(
         "record_count_consistent",
-        "Whether both complete FASTQs contain the same number of records. Null when the sampling limit is reached before end of file.",
+        "Whether both complete FASTQs contain the same number of records. Full-stream reservoir validation is retained during replay; null for an unvalidated prefix.",
         record_count_consistent,
         None,
     );
@@ -1042,7 +1036,7 @@ fn build_result(
     } else {
         let mismatch_exceeds_policy = mismatch_fraction
             .is_some_and(|fraction| fraction > policy.maximum_mismatch_fraction)
-            || maximum_position_mismatch_fraction
+            || supported_position_mismatch_fraction
                 .is_some_and(|fraction| fraction > policy.maximum_mismatch_fraction);
         let evidence_is_incomplete = comparable_fraction
             .is_some_and(|fraction| fraction < policy.minimum_comparable_fraction)

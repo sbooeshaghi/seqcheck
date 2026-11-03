@@ -208,6 +208,9 @@ class PerturbationRuntimeTests(unittest.TestCase):
         d04, d04_eligible = MODULE.mutation_for_read_operator(
             "D04", "introduce_by_substitution", read_target
         )
+        d05, d05_eligible = MODULE.mutation_for_read_operator(
+            "D05", "single_base_insertion", read_target
+        )
 
         self.assertTrue(d01_eligible(sequence))
         self.assertEqual(len(d01(sequence)), 5)
@@ -217,6 +220,42 @@ class PerturbationRuntimeTests(unittest.TestCase):
         self.assertEqual(d03(sequence)[2:6], b"AAAC")
         self.assertTrue(d04_eligible(sequence))
         self.assertEqual(len(d04(sequence)), len(sequence))
+        self.assertTrue(d05_eligible(sequence))
+        self.assertEqual(d05(sequence), b"GGCAAAAT")
+        self.assertEqual(len(d05(sequence)), len(sequence))
+        two_base_target = {
+            "regions": [region],
+            "details": {"target_position": 2, "inserted_bases": 2},
+        }
+        d05_two, d05_two_eligible = MODULE.mutation_for_read_operator(
+            "D05", "two_base_insertion", two_base_target
+        )
+        self.assertTrue(d05_two_eligible(sequence))
+        self.assertEqual(d05_two(sequence), b"GGCCAAAA")
+        self.assertEqual(len(d05_two(sequence)), len(sequence))
+        prefix_target = {
+            "regions": [region],
+            "details": {
+                "target_position": 0,
+                "inserted_bases": 2,
+                "inserted_sequence": "TT",
+            },
+        }
+        d05_prefix, d05_prefix_eligible = MODULE.mutation_for_read_operator(
+            "D05", "two_base_insertion", prefix_target
+        )
+        self.assertTrue(d05_prefix_eligible(sequence))
+        self.assertEqual(d05_prefix(sequence), b"TTGGAAAA")
+        two_base_target["details"]["inserted_bases"] = 1
+        with self.assertRaisesRegex(ValueError, "requires inserted_bases=2"):
+            MODULE.mutation_for_read_operator(
+                "D05", "two_base_insertion", two_base_target
+            )
+        read_target["details"]["target_position"] = -1
+        with self.assertRaisesRegex(ValueError, "must not be negative"):
+            MODULE.mutation_for_read_operator(
+                "D05", "single_base_insertion", read_target
+            )
 
     def test_onlist_reader_finds_tokens_and_offlist_sequence(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

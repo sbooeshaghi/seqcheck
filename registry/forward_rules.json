@@ -1,0 +1,638 @@
+{
+  "schema_version": "0.2.0",
+  "model": "fixed_seqspec_forward_qc",
+  "ground_truth": "seqspec_fixed_reads_perturbed",
+  "offset_convention": {
+    "start_shift": "ReadStart(d) moves the start d bases in sequencing direction and yields constrained-sequence offset -d. Its molecule-coordinate window shift is +d on pos and -d on neg.",
+    "prefix_insertion": "A t-base prefix insertion, retaining the same primer and cycle count, yields downstream read-coordinate offsets +t. Its coordinate effect equals ReadStart(-t); sequence equivalence also requires matching upstream context."
+  },
+  "parameter_defaults": {
+    "event_fractions": [
+      0.0001,
+      0.001,
+      0.01,
+      0.05,
+      0.1,
+      0.2
+    ],
+    "edit_lengths": [
+      1,
+      2
+    ],
+    "signed_offsets": [
+      -2,
+      -1,
+      1,
+      2
+    ],
+    "seeds": [
+      101,
+      211,
+      307
+    ]
+  },
+  "rules": [
+    {
+      "operator_id": "ERR:operator:assignment_binding_insertion",
+      "selector": "spec",
+      "detectability": "direct",
+      "simulation_status": "planned",
+      "parameters": {
+        "binding": [
+          "unexpected_input"
+        ]
+      },
+      "note": "Add an input that has no declared file/read binding."
+    },
+    {
+      "operator_id": "ERR:operator:assignment_binding_deletion",
+      "selector": "files",
+      "detectability": "direct",
+      "simulation_status": "implemented",
+      "protocol_operator_ids": [
+        "S03"
+      ],
+      "parameters": {
+        "binding": [
+          "omit_expected_input"
+        ]
+      },
+      "note": "Omit one expected FASTQ input."
+    },
+    {
+      "operator_id": "ERR:operator:assignment_binding_substitution",
+      "selector": "files",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "protocol_operator_ids": [
+        "S01"
+      ],
+      "parameters": {
+        "binding": [
+          "rename_or_reassign"
+        ]
+      },
+      "note": "Detection depends on whether the replacement is ambiguous or disagrees with region constraints."
+    },
+    {
+      "operator_id": "ERR:operator:declaration_node_insertion",
+      "selector": "none",
+      "detectability": "out_of_scope",
+      "simulation_status": "out_of_scope",
+      "parameters": {},
+      "note": "Excluded because the forward benchmark holds seqspec fixed."
+    },
+    {
+      "operator_id": "ERR:operator:declaration_node_deletion",
+      "selector": "none",
+      "detectability": "out_of_scope",
+      "simulation_status": "out_of_scope",
+      "parameters": {},
+      "note": "Excluded because the forward benchmark holds seqspec fixed."
+    },
+    {
+      "operator_id": "ERR:operator:declaration_value_substitution",
+      "selector": "none",
+      "detectability": "out_of_scope",
+      "simulation_status": "out_of_scope",
+      "parameters": {},
+      "note": "Excluded because the forward benchmark holds seqspec fixed."
+    },
+    {
+      "operator_id": "ERR:operator:declaration_child_permutation",
+      "selector": "none",
+      "detectability": "out_of_scope",
+      "simulation_status": "out_of_scope",
+      "parameters": {},
+      "note": "Excluded because the forward benchmark holds seqspec fixed."
+    },
+    {
+      "operator_id": "ERR:operator:sequence_substitution",
+      "selector": "projected_regions",
+      "detectability": "parameter_dependent",
+      "simulation_status": "implemented",
+      "parameters": {
+        "domain": [
+          "molecule"
+        ],
+        "event_fractions": "$event_fractions",
+        "substitutions_per_record": [
+          1
+        ]
+      },
+      "note": "Choose a replacement that violates a fixed or onlist constraint.",
+      "illustrations": [
+        {
+          "order": 1,
+          "label": "Base substitution",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:sequence_insertion",
+      "selector": "boundaries",
+      "detectability": "direct",
+      "simulation_status": "implemented",
+      "parameters": {
+        "domain": [
+          "molecule"
+        ],
+        "event_fractions": "$event_fractions",
+        "edit_lengths": "$edit_lengths"
+      },
+      "note": "Insert molecule bases while retaining the same primer and cycle count; update the primer's molecule coordinates when the edit precedes it.",
+      "illustrations": [
+        {
+          "order": 3,
+          "label": "Molecule insertion",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:sequence_deletion",
+      "selector": "projected_regions",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "domain": [
+          "molecule"
+        ],
+        "event_fractions": "$event_fractions",
+        "edit_lengths": "$edit_lengths"
+      },
+      "note": "Delete molecule bases, move the primer interval if needed, and retain cycle count using explicit continuation context in sequencing direction.",
+      "illustrations": [
+        {
+          "order": 4,
+          "label": "Molecule deletion",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:region_insertion",
+      "selector": "boundaries",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Insert a region and hold the read projection fixed.",
+      "illustrations": [
+        {
+          "order": 5,
+          "label": "Region insertion",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:region_deletion",
+      "selector": "projected_regions",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Delete a region and read through into downstream context.",
+      "illustrations": [
+        {
+          "order": 6,
+          "label": "Region deletion",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:region_permutation",
+      "selector": "adjacent_region_pairs",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Exchange adjacent regions only when their observable constraints differ.",
+      "illustrations": [
+        {
+          "order": 7,
+          "label": "Adjacent region swap",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:region_orientation_flip",
+      "selector": "constrained_regions",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Reverse-complement one region while retaining its identity and position.",
+      "illustrations": [
+        {
+          "order": 8,
+          "label": "Region reverse complement",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:projection_strand_selection",
+      "selector": "orientation_reads",
+      "detectability": "conditional",
+      "simulation_status": "represented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "The primitive fixed-window strand flip is represented by same-window reverse complement."
+    },
+    {
+      "operator_id": "ERR:operator:projection_start_shift",
+      "selector": "constrained_reads",
+      "detectability": "direct",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions",
+        "signed_offsets": "$signed_offsets"
+      },
+      "note": "ReadStart(d) moves the start in sequencing direction and yields offset -d on either strand; molecule-coordinate displacement is strand-dependent.",
+      "illustrations": [
+        {
+          "order": 12,
+          "label": "Shifted read start",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:projection_length_change",
+      "selector": "reads",
+      "detectability": "direct",
+      "simulation_status": "represented",
+      "parameters": {
+        "event_fractions": "$event_fractions",
+        "edit_lengths": "$edit_lengths"
+      },
+      "note": "Negative length changes are represented by read truncation."
+    },
+    {
+      "operator_id": "ERR:operator:quality_score_substitution",
+      "selector": "projected_regions",
+      "detectability": "direct",
+      "simulation_status": "pilot_only",
+      "parameters": {
+        "event_fractions": "$event_fractions",
+        "phred_scores": [
+          5,
+          10,
+          20
+        ]
+      },
+      "note": "Replace quality scores within one declared region."
+    },
+    {
+      "operator_id": "ERR:operator:record_pair_insertion",
+      "selector": "boundaries",
+      "detectability": "direct",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions",
+        "edit_lengths": "$edit_lengths"
+      },
+      "note": "Insert bases and paired quality scores so the FASTQ record remains valid."
+    },
+    {
+      "operator_id": "ERR:operator:record_pair_deletion",
+      "selector": "projected_regions",
+      "detectability": "direct",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions",
+        "edit_lengths": "$edit_lengths"
+      },
+      "note": "Delete the same interval from FASTQ bases and quality scores."
+    },
+    {
+      "operator_id": "ERR:operator:source_segment_reassignment",
+      "selector": "reads",
+      "detectability": "conditional",
+      "simulation_status": "represented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "The source primitive is represented by chimera and foreign-source macros."
+    },
+    {
+      "operator_id": "ERR:operator:molecule_copy_number_change",
+      "selector": "random_regions",
+      "detectability": "sample_dependent",
+      "simulation_status": "represented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "The source multiplicity primitive is represented by the diversity-collapse benchmark macro."
+    },
+    {
+      "operator_id": "ERR:operator:dataset_record_insertion",
+      "selector": "reads",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "An inserted record is observable only if its contents or record relations violate a declared expectation."
+    },
+    {
+      "operator_id": "ERR:operator:dataset_record_deletion",
+      "selector": "reads",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Record loss is directly observable only when a mate or another declared relation is available."
+    },
+    {
+      "operator_id": "ERR:operator:relation_link_insertion",
+      "selector": "overlap_pairs",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Requires at least one declared or region-grounded record relation."
+    },
+    {
+      "operator_id": "ERR:operator:relation_link_deletion",
+      "selector": "overlap_pairs",
+      "detectability": "direct",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Remove mates from one side of a relation."
+    },
+    {
+      "operator_id": "ERR:operator:relation_link_substitution",
+      "selector": "overlap_pairs",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Pair records with the wrong mate while retaining valid records."
+    },
+    {
+      "operator_id": "ERR:operator:sequence_replacement",
+      "selector": "projected_regions",
+      "detectability": "parameter_dependent",
+      "simulation_status": "implemented",
+      "parameters": {
+        "domain": [
+          "molecule"
+        ],
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Choose a same-length replacement outside a declared onlist or fixed constraint.",
+      "illustrations": [
+        {
+          "order": 2,
+          "label": "Incorrect barcode",
+          "where": {
+            "sequence_type": "onlist"
+          }
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:sequence_reversal",
+      "selector": "constrained_regions",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "domain": [
+          "molecule"
+        ],
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Reverse one constrained interval without complementing it."
+    },
+    {
+      "operator_id": "ERR:operator:sequence_reverse_complement",
+      "selector": "constrained_regions",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "domain": [
+          "molecule"
+        ],
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Reverse-complement one constrained interval without changing region identity."
+    },
+    {
+      "operator_id": "ERR:operator:fixed_length_insertion",
+      "selector": "boundaries",
+      "detectability": "direct",
+      "simulation_status": "implemented",
+      "parameters": {
+        "domain": [
+          "molecule"
+        ],
+        "event_fractions": "$event_fractions",
+        "edit_lengths": "$edit_lengths"
+      },
+      "note": "This is the observed fixed-cycle effect of molecule insertion, including terminal clipping."
+    },
+    {
+      "operator_id": "ERR:operator:region_replacement",
+      "selector": "projected_regions",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "The replacement must differ under an observed sequence constraint."
+    },
+    {
+      "operator_id": "ERR:operator:region_duplication",
+      "selector": "projected_regions",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Duplicate one region, displace later regions, and clip the terminal suffix under fixed projection length.",
+      "illustrations": [
+        {
+          "order": 9,
+          "label": "Region duplication",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:projection_anchor_selection",
+      "selector": "alternate_primer_reads",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Requires another declared primer interval and a realized source window. The read-only Parse pilot skips this case instead of substituting an arbitrary start shift.",
+      "illustrations": [
+        {
+          "order": 10,
+          "label": "Alternate primer",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:read_truncation",
+      "selector": "reads",
+      "detectability": "direct",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions",
+        "edit_lengths": "$edit_lengths"
+      },
+      "note": "Shorten the projection before at least one declared region endpoint.",
+      "illustrations": [
+        {
+          "order": 13,
+          "label": "Truncated read",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:orientation_reversal",
+      "selector": "orientation_reads",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Reverse-complement the same molecule window; FASTQ is still displayed 5-prime to 3-prime.",
+      "illustrations": [
+        {
+          "order": 11,
+          "label": "Whole-read reverse complement",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:opposite_strand_priming",
+      "selector": "orientation_reads",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Using the other side of the same primer composes a strand flip with a start shift."
+    },
+    {
+      "operator_id": "ERR:operator:chimera",
+      "selector": "reads",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Assign the record prefix and suffix to two source molecules.",
+      "illustrations": [
+        {
+          "order": 14,
+          "label": "Chimeric read",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:foreign_source_read",
+      "selector": "reads",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Assign the complete record to a source outside the declared assay population.",
+      "illustrations": [
+        {
+          "order": 15,
+          "label": "Unrecognized read",
+          "where": {}
+        }
+      ]
+    },
+    {
+      "operator_id": "ERR:operator:file_swap",
+      "selector": "file_pairs",
+      "detectability": "conditional",
+      "simulation_status": "implemented",
+      "protocol_operator_ids": [
+        "S02"
+      ],
+      "parameters": {},
+      "note": "Swapped reads must differ in length, constraints, orientation, or overlap to be distinguishable."
+    },
+    {
+      "operator_id": "ERR:operator:dataset_record_replacement",
+      "selector": "reads",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "exclude_discrepancies": [
+        "ERR:discrepancy:region_coverage",
+        "ERR:discrepancy:primer_placement",
+        "ERR:discrepancy:base_quality",
+        "ERR:discrepancy:random_sequence_diversity"
+      ],
+      "parameters": {
+        "event_fractions": "$event_fractions",
+        "preserve_read_length": true,
+        "preserve_quality": true
+      },
+      "note": "Replace complete records with sequences selected to violate every applicable observed constraint."
+    },
+    {
+      "operator_id": "ERR:operator:dataset_record_duplication",
+      "selector": "reads",
+      "detectability": "sample_dependent",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "The diversity response depends on sample size and the original sequence distribution."
+    },
+    {
+      "operator_id": "ERR:operator:diversity_collapse",
+      "selector": "random_regions",
+      "detectability": "sample_dependent",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions",
+        "retained_sequence_fractions": [
+          0.01,
+          0.1,
+          0.5
+        ]
+      },
+      "note": "Change source multiplicities to reduce effective sequence support. This is a benchmark macro, not an inferred cause."
+    },
+    {
+      "operator_id": "ERR:operator:relation_reassignment",
+      "selector": "overlap_pairs",
+      "detectability": "conditional",
+      "simulation_status": "planned",
+      "parameters": {
+        "event_fractions": "$event_fractions"
+      },
+      "note": "Reassign mates while preserving individual FASTQ records."
+    }
+  ]
+}

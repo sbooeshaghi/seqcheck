@@ -24,7 +24,7 @@ SCHEMA_VERSION = "0.1.0"
 BUILDER_VERSION = "0.1.0"
 OPERATOR_IDS = tuple(
     [f"S{index:02d}" for index in range(1, 11)]
-    + [f"D{index:02d}" for index in range(1, 5)]
+    + [f"D{index:02d}" for index in range(1, 6)]
 )
 SELECTION_IDENTITY_FIELDS = (
     "schema_version",
@@ -798,6 +798,26 @@ def operator_target(
                     "selected read has a fixed scannable primer and substitution window",
                 )
         return inapplicable("selected reads have no fixed scannable primer")
+    if operator_id == "D05":
+        boundary = select_read_indel_boundary(profiles)
+        if boundary is None:
+            return inapplicable(
+                "no adjacent projected leaves have a checkable downstream region"
+            )
+        profile, left, right, downstream = boundary
+        return applicable_target(
+            ["single_base_insertion"],
+            profile_target(
+                [profile],
+                downstream,
+                {
+                    "target_position": right["start"],
+                    "inserted_bases": 1,
+                    "boundary_region_ids": [left["region_id"], right["region_id"]],
+                },
+            ),
+            "a checkable region begins at an internal read boundary",
+        )
     raise ValueError(f"unsupported perturbation operator: {operator_id}")
 
 
@@ -840,6 +860,39 @@ def select_boundary(
         ),
     )
     return profile, left, right, direction, deltas
+
+
+def select_read_indel_boundary(
+    profiles: list[dict[str, Any]],
+) -> (
+    tuple[
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+        list[dict[str, Any]],
+    ]
+    | None
+):
+    candidates = []
+    for profile in profiles:
+        projected = profile["projected"]
+        for index, (left, right) in enumerate(zip(projected, projected[1:])):
+            checkable = concrete_fixed(right) or usable_onlist(right, local_only=False)
+            if not checkable or right["start"] <= 0:
+                continue
+            candidates.append((profile, left, right, projected[index + 1 :]))
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda value: (
+            0 if value[0]["case"]["selection_role"] == "primary" else 1,
+            0 if concrete_fixed(value[2]) else 1,
+            value[0]["case"]["fastq_accession"],
+            value[2]["start"],
+            value[2]["region_id"],
+        ),
+    )
 
 
 def select_profile_region(

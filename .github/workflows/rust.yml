@@ -1,0 +1,31 @@
+name: Rust
+
+on:
+  push:
+    branches: [devel, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: seqcheck
+      - uses: actions/checkout@v4
+        with:
+          repository: pachterlab/seqspec
+          ref: b78638c4e718c4727c12ba350ae3c272f3e27abf
+          path: seqspec
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+        working-directory: seqcheck
+      - run: cargo test --locked
+        working-directory: seqcheck
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        working-directory: seqcheck

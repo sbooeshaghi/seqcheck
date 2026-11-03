@@ -22,7 +22,7 @@ except ModuleNotFoundError:
     from scripts import sample_fastq as sampler
 
 
-RUNTIME_VERSION = "0.1.0"
+RUNTIME_VERSION = "0.2.0"
 FastqRecord = sampler.FastqRecord
 
 
@@ -458,9 +458,9 @@ def mutation_for_read_operator(
         truncate_to = strict_int(
             target.get("details", {}).get("truncate_to_bases"), "D01 truncation length"
         )
-        return lambda sequence: sequence[:truncate_to], lambda sequence: len(
-            sequence
-        ) > truncate_to
+        return lambda sequence: sequence[
+            :truncate_to
+        ], lambda sequence: len(sequence) > truncate_to
     if operator_id == "D02":
         region = only(regions, "D02 region")
         position = strict_int(
@@ -480,11 +480,14 @@ def mutation_for_read_operator(
         entries = onlist_entries or set()
         replacement = first_offlist_sequence(stop - start, entries).encode()
         return (
-            lambda sequence: sequence[:start] + replacement + sequence[stop:]
-            if len(sequence) >= stop
-            else sequence,
-            lambda sequence: len(sequence) >= stop
-            and sequence[start:stop] != replacement,
+            lambda sequence: (
+                sequence[:start] + replacement + sequence[stop:]
+                if len(sequence) >= stop
+                else sequence
+            ),
+            lambda sequence: (
+                len(sequence) >= stop and sequence[start:stop] != replacement
+            ),
         )
     if operator_id == "D04":
         primer = concrete_dna(only(regions, "D04 primer").get("sequence"), "D04 primer")
@@ -509,9 +512,10 @@ def mutation_for_read_operator(
                     + sequence[position + len(motif_bytes) :]
                 )
 
-            return introduce, lambda sequence: insertion_window(
-                sequence, motif_bytes
-            ) is not None
+            return (
+                introduce,
+                lambda sequence: insertion_window(sequence, motif_bytes) is not None,
+            )
         if variant == "remove_by_substitution":
 
             def remove(sequence: bytes) -> bytes:
@@ -523,6 +527,55 @@ def mutation_for_read_operator(
 
             return remove, lambda sequence: sequence.find(motif_bytes) >= 0
         raise ValueError(f"unsupported D04 variant: {variant}")
+    if operator_id == "D05":
+        inserted_bases_by_variant = {
+            "single_base_insertion": 1,
+            "two_base_insertion": 2,
+        }
+        inserted_bases = inserted_bases_by_variant.get(variant)
+        if inserted_bases is None:
+            raise ValueError(f"unsupported D05 variant: {variant}")
+        details = target.get("details", {})
+        declared_inserted_bases = strict_int(
+            details.get("inserted_bases", inserted_bases),
+            "D05 inserted bases",
+        )
+        if declared_inserted_bases != inserted_bases:
+            raise ValueError(
+                f"D05 variant {variant} requires inserted_bases={inserted_bases}"
+            )
+        position = strict_int(
+            details.get("target_position"),
+            "D05 target position",
+        )
+        if position < 0:
+            raise ValueError("D05 target position must not be negative")
+        inserted_sequence = details.get("inserted_sequence")
+        if inserted_sequence is not None:
+            inserted_sequence = str(inserted_sequence).upper()
+            if len(inserted_sequence) != inserted_bases or any(
+                base not in "ACGT" for base in inserted_sequence
+            ):
+                raise ValueError(
+                    "D05 inserted sequence must contain one concrete base per "
+                    "inserted position"
+                )
+            inserted_sequence_bytes = inserted_sequence.encode()
+        else:
+            inserted_sequence_bytes = None
+
+        def insert(sequence: bytes) -> bytes:
+            if position + inserted_bases > len(sequence):
+                return sequence
+            inserted = inserted_sequence_bytes
+            if inserted is None:
+                inserted = bytes(
+                    ord(substitute_base(chr(base)))
+                    for base in sequence[position : position + inserted_bases]
+                )
+            return sequence[:position] + inserted + sequence[position:-inserted_bases]
+
+        return insert, lambda sequence: position <= len(sequence) - inserted_bases
     raise ValueError(f"unsupported read mutation operator: {operator_id}")
 
 

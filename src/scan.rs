@@ -1,6 +1,5 @@
 use crate::context::ResolvedInput;
 use anyhow::{bail, Context, Result};
-use flate2::read::MultiGzDecoder;
 use seqspec::region::RegionCoordinate;
 use seqspec::utils::is_remote_source;
 use std::fs::File;
@@ -20,6 +19,8 @@ pub trait FastqCollector {
 #[derive(Debug, Clone, Copy)]
 pub struct FastqRecord<'a> {
     pub index: usize,
+    pub name: &'a str,
+    pub header: &'a str,
     pub sequence: &'a str,
     pub quality: &'a str,
 }
@@ -60,36 +61,35 @@ where
     F: FnMut(FastqRecord<'_>) -> Result<()>,
 {
     let limit = if n_reads == 0 { usize::MAX } else { n_reads };
-    let Some(mut records) = open_fastq(input)? else {
-        return Ok(0);
-    };
+    let mut records = open_fastq(input)?;
     let mut sampled = 0usize;
 
     while sampled < limit {
-        let Some(record) = records.iter_record().with_context(|| {
+        if !records.next().with_context(|| {
             format!(
                 "failed to read FASTQ record {} from {}",
                 sampled + 1,
                 input.input_source
             )
-        })?
-        else {
+        })? {
             break;
-        };
+        }
 
-        let sequence = record.seq();
-        let quality = record.qual();
-        validate_fastq_record(sequence, quality, sampled + 1)?;
+        let sequence = &records.sequence;
+        let quality = &records.quality;
+        validate_fastq_record(sequence, quality, records.record_index)?;
         sampled += 1;
         observe(FastqRecord {
-            index: sampled,
+            index: records.record_index,
+            name: &records.name,
+            header: &records.header,
             sequence,
             quality,
         })
         .with_context(|| {
             format!(
                 "failed to inspect FASTQ record {} from {}",
-                sampled, input.input_source
+                records.record_index, input.input_source
             )
         })?;
     }
@@ -97,80 +97,229 @@ where
     Ok(sampled)
 }
 
-pub(crate) fn open_fastq(input: &ResolvedInput) -> Result<Option<kseq::Paths<'static>>> {
+/// Traverse a tuple with any number of declared read objects in source order.
+pub fn scan_read_tuples<F>(
+    inputs: &[ResolvedInput],
+    n_reads: usize,
+    mut observe: F,
+) -> Result<usize>
+where
+    F: FnMut(&[FastqRecord<'_>]) -> Result<()>,
+{
+    if inputs.is_empty() {
+        bail!("no FASTQ inputs supplied");
+    }
+    let mut read_ids = std::collections::HashSet::new();
+    for input in inputs {
+        if !read_ids.insert(&input.read.read_id) {
+            bail!("tuple inputs must represent distinct read objects; multiple files for '{}' require independent processing", input.read.read_id);
+        }
+    }
+    let mut readers = inputs.iter().map(open_fastq).collect::<Result<Vec<_>>>()?;
+    let mut count = 0;
+    while n_reads == 0 || count < n_reads {
+        let present = readers
+            .iter_mut()
+            .zip(inputs)
+            .map(|(reader, input)| {
+                reader.next().with_context(|| {
+                    format!(
+                        "failed to read FASTQ record {} from {}",
+                        count + 1,
+                        input.input_source
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if present.iter().all(|p| !p) {
+            break;
+        }
+        if present.iter().any(|p| !p) {
+            bail!(
+                "FASTQ tuple has unequal record counts at record {}",
+                count + 1
+            );
+        }
+        count += 1;
+        let records = readers
+            .iter()
+            .map(|r| FastqRecord {
+                index: r.record_index,
+                name: &r.name,
+                header: &r.header,
+                sequence: &r.sequence,
+                quality: &r.quality,
+            })
+            .collect::<Vec<_>>();
+        for (record, input) in records.iter().zip(inputs) {
+            validate_fastq_record(record.sequence, record.quality, record.index).with_context(
+                || {
+                    format!(
+                        "invalid FASTQ record {} in {}",
+                        record.index, input.input_source
+                    )
+                },
+            )?;
+            if normalize_record_name(record.name) != normalize_record_name(records[0].name) {
+                bail!(
+                    "FASTQ tuple names differ at record {}: '{}' in {} does not match '{}'",
+                    record.index,
+                    record.name,
+                    input.input_source,
+                    records[0].name
+                );
+            }
+        }
+        observe(&records)
+            .with_context(|| format!("failed to process tuple record {}", records[0].index))?;
+    }
+    Ok(count)
+}
+
+pub(crate) fn normalize_record_name(name: &str) -> &str {
+    name.strip_suffix("/1")
+        .or_else(|| name.strip_suffix("/2"))
+        .unwrap_or(name)
+}
+
+pub(crate) fn open_fastq(input: &ResolvedInput) -> Result<FastqReader> {
+    if let Some(sample) = &input.sample {
+        let mut reader = FastqReader::new(Box::new(std::io::Cursor::new(Vec::<u8>::new())))?;
+        reader.sample = Some(sample.clone());
+        return Ok(reader);
+    }
     if is_remote_source(&input.input_source) {
         input
             .remote_access
-            .with_reader(&input.input_source, |reader| {
-                let mut reader = BufReader::new(reader);
-                let prefix = reader.fill_buf()?;
-                if prefix.is_empty() {
-                    return Ok(None);
-                }
-                if prefix.starts_with(&[0x1f, 0x8b]) {
-                    let mut reader = BufReader::new(MultiGzDecoder::new(reader));
-                    if reader.fill_buf()?.is_empty() {
-                        return Ok(None);
-                    }
-                    return kseq::parse_reader(reader)
-                        .map(Some)
-                        .with_context(|| format!("failed to open FASTQ {}", input.input_source));
-                }
-                kseq::parse_reader(reader)
-                    .map(Some)
-                    .with_context(|| format!("failed to open FASTQ {}", input.input_source))
-            })
-    } else if local_input_is_empty(&input.input_path)? {
-        Ok(None)
+            .with_reader(&input.input_source, FastqReader::new)
     } else {
-        Ok(Some(
-            kseq::parse_path(input.input_path.clone())
-                .with_context(|| format!("failed to open FASTQ {}", input.input_source))?,
-        ))
+        FastqReader::new(Box::new(File::open(&input.input_path)?))
     }
 }
 
 pub(crate) fn next_owned_fastq_record(
-    records: &mut kseq::Paths<'static>,
+    records: &mut FastqReader,
     input_source: &str,
     record_index: usize,
 ) -> Result<Option<OwnedFastqRecord>> {
-    let Some(record) = records.iter_record().with_context(|| {
+    if !records.next().with_context(|| {
         format!(
             "failed to read FASTQ record {} from {}",
             record_index, input_source
         )
-    })?
-    else {
+    })? {
         return Ok(None);
-    };
+    }
 
-    let sequence = record.seq();
-    let quality = record.qual();
+    let sequence = &records.sequence;
+    let quality = &records.quality;
     validate_fastq_record(sequence, quality, record_index)?;
 
     Ok(Some(OwnedFastqRecord {
-        index: record_index,
-        name: record.head().to_string(),
+        index: records.record_index,
+        name: records.name.clone(),
         sequence: sequence.to_string(),
     }))
 }
 
-fn local_input_is_empty(path: &std::path::Path) -> Result<bool> {
-    let mut file = File::open(path)?;
-    let mut prefix = [0u8; 2];
-    let prefix_len = file.read(&mut prefix)?;
-    if prefix_len == 0 {
-        return Ok(true);
-    }
-    if prefix_len < 2 || prefix != [0x1f, 0x8b] {
-        return Ok(false);
+pub(crate) struct FastqReader {
+    sample: Option<std::sync::Arc<crate::sampling::ReadSample>>,
+    sample_cursor: usize,
+    record_index: usize,
+    reader: Box<dyn BufRead>,
+    line: String,
+    name: String,
+    header: String,
+    sequence: String,
+    quality: String,
+}
+
+impl FastqReader {
+    fn new(reader: Box<dyn Read>) -> Result<Self> {
+        let reader = Box::new(BufReader::new(crate::input::decompress(reader)?));
+        Ok(Self {
+            sample: None,
+            sample_cursor: 0,
+            record_index: 0,
+            reader,
+            line: String::new(),
+            name: String::new(),
+            header: String::new(),
+            sequence: String::new(),
+            quality: String::new(),
+        })
     }
 
-    let file = File::open(path)?;
-    let mut decoder = MultiGzDecoder::new(file);
-    let mut byte = [0u8; 1];
-    Ok(decoder.read(&mut byte)? == 0)
+    fn read_line(&mut self) -> Result<bool> {
+        self.line.clear();
+        if self.reader.read_line(&mut self.line)? == 0 {
+            return Ok(false);
+        }
+        if self.line.ends_with('\n') {
+            self.line.pop();
+            if self.line.ends_with('\r') {
+                self.line.pop();
+            }
+        }
+        Ok(true)
+    }
+
+    fn next(&mut self) -> Result<bool> {
+        if let Some(sample) = &self.sample {
+            let Some(record) = sample.records.get(self.sample_cursor) else {
+                return Ok(false);
+            };
+            self.sample_cursor += 1;
+            self.record_index = record.index;
+            self.name.clone_from(&record.name);
+            self.header.clone_from(&record.header);
+            self.sequence.clone_from(&record.sequence);
+            self.quality.clone_from(&record.quality);
+            return Ok(true);
+        }
+        if !self.read_line()? {
+            return Ok(false);
+        }
+        let header = self
+            .line
+            .strip_prefix('@')
+            .context("expected FASTQ @ header")?;
+        if header.trim().is_empty() {
+            bail!("FASTQ header has no read name");
+        }
+        self.name.clear();
+        self.header = header.to_string();
+        self.name
+            .push_str(header.split_whitespace().next().unwrap());
+        self.sequence.clear();
+        loop {
+            if !self.read_line()? {
+                bail!("FASTQ record has no + separator or quality scores");
+            }
+            if self.line.starts_with('+') {
+                break;
+            }
+            if self.line.is_empty() || !self.line.bytes().all(|base| base.is_ascii_alphabetic()) {
+                bail!("invalid FASTQ sequence line; the + separator must begin its own line");
+            }
+            self.sequence.push_str(&self.line);
+        }
+        if self.sequence.is_empty() {
+            bail!("FASTQ record has an empty sequence");
+        }
+        self.quality.clear();
+        while self.quality.len() < self.sequence.len() {
+            if !self.read_line()? || self.line.is_empty() {
+                bail!("FASTQ record has incomplete quality scores");
+            }
+            self.quality.push_str(&self.line);
+        }
+        if self.quality.len() != self.sequence.len() {
+            bail!("FASTQ sequence and quality lengths differ");
+        }
+        self.record_index += 1;
+        Ok(true)
+    }
 }
 
 fn validate_fastq_record(sequence: &str, quality: &str, record_index: usize) -> Result<()> {
@@ -237,6 +386,18 @@ pub fn extract_region(sequence: &str, region: &RegionCoordinate) -> Option<Strin
     extract_region_slice(sequence, region).map(str::to_string)
 }
 
+/// Read a bounded local FASTQ prefix without requiring an existing assay.
+pub fn read_sequence_prefix(path: &std::path::Path, n: usize) -> Result<Vec<Vec<u8>>> {
+    anyhow::ensure!(n > 0, "inference requires a bounded read count");
+    let mut reader = FastqReader::new(Box::new(File::open(path)?))?;
+    let mut sequences = Vec::new();
+    while sequences.len() < n && reader.next()? {
+        validate_fastq_record(&reader.sequence, &reader.quality, reader.record_index)?;
+        sequences.push(reader.sequence.to_ascii_uppercase().into_bytes());
+    }
+    Ok(sequences)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,7 +427,8 @@ mod tests {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         std::fs::write(&path, encoder.finish().unwrap()).unwrap();
 
-        assert!(local_input_is_empty(&path).unwrap());
+        let mut reader = FastqReader::new(Box::new(File::open(&path).unwrap())).unwrap();
+        assert!(!reader.next().unwrap());
 
         std::fs::remove_file(path).unwrap();
     }

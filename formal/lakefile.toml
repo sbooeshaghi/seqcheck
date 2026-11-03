@@ -1,0 +1,14 @@
+name = "seqcheckModel"
+version = "0.1.0"
+defaultTargets = ["SeqcheckModel", "seqcheck-model-vectors", "seqcheck-error-operators"]
+
+[[lean_lib]]
+name = "SeqcheckModel"
+
+[[lean_exe]]
+name = "seqcheck-model-vectors"
+root = "Main"
+
+[[lean_exe]]
+name = "seqcheck-error-operators"
+root = "RegistryMain"

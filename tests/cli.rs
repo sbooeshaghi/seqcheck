@@ -10,6 +10,219 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+// The same asymmetric four-base sequence is tested as a fixed motif and a
+// one-entry barcode list. N flanks prevent accidental matches in these fixtures.
+fn localization_report(command: &str, strand: &str, motif: &str, reads: &[&str]) -> Value {
+    let root = std::path::PathBuf::from(temp_path("localization"));
+    fs::create_dir_all(&root).unwrap();
+    let onlist = root.join("barcodes.txt");
+    fs::write(&onlist, format!("{motif}\n")).unwrap();
+    let leaf = |id: &str, kind: &str, sequence: &str| {
+        let role = match (id.ends_with("primer"), kind) {
+            (true, _) => "RGN:technical:primer",
+            (_, "fixed") => "RGN:technical:linker",
+            (_, "onlist") => "RGN:partition:cell",
+            _ => "RGN:unknown:unclassified",
+        };
+        serde_json::json!({
+            "region_id": id, "region_type": [role],
+            "name": id, "sequence_type": kind, "sequence": sequence,
+            "min_len": sequence.len(), "max_len": sequence.len(), "regions": []
+        })
+    };
+    let mut barcode = leaf("barcode", "onlist", "NNNN");
+    barcode["onlist"] = serde_json::json!({
+        "file_id": "barcodes.txt", "filename": "barcodes.txt", "filetype": "txt",
+        "filesize": 0, "url": onlist, "urltype": "local", "md5": "0".repeat(32)
+    });
+    let spec = serde_json::json!({
+        "seqspec_version": "0.5.0", "assay_id": "localization", "name": "Localization",
+        "doi": "", "date": "04 September 2026", "description": "Exact-hit localization fixture",
+        "modalities": ["rna"], "lib_struct": "",
+        "sequence_kit": "Custom", "sequence_protocol": "Custom", "library_kit": "Custom", "library_protocol": "Custom",
+        "sequence_spec": [{
+            "read_id": "read", "name": "read", "modality": "rna", "strand": strand,
+            "primer_id": if strand == "pos" { "left_primer" } else { "right_primer" },
+            "min_len": 12, "max_len": 12,
+            "files": [{"file_id": "reads.fastq", "filename": "reads.fastq", "filetype": "fastq",
+                "filesize": 0, "url": "reads.fastq", "urltype": "local", "md5": "0".repeat(32)}]
+        }],
+        "library_spec": [{
+            "region_id": "rna", "region_type": ["RGN:unknown:unclassified"], "name": "rna",
+            "sequence_type": "joined", "sequence": format!("GGGGXX{motif}NNNNXXCCCC"), "min_len": 20, "max_len": 20,
+            "regions": [leaf("left_primer", "fixed", "GGGG"), leaf("left_flank", "random", "XX"),
+                leaf("target", "fixed", motif), barcode, leaf("right_flank", "random", "XX"),
+                leaf("right_primer", "fixed", "CCCC")]
+        }]
+    });
+    let spec_path = root.join("spec.json");
+    fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let fastq = root.join("reads.fastq");
+    let content = reads
+        .iter()
+        .enumerate()
+        .map(|(index, sequence)| {
+            format!(
+                "@read{index}\n{sequence}\n+\n{}\n",
+                "I".repeat(sequence.len())
+            )
+        })
+        .collect::<String>();
+    fs::write(&fastq, content).unwrap();
+    let result = parse_json(&[
+        command,
+        "-s",
+        spec_path.to_str().unwrap(),
+        "-m",
+        "rna",
+        "-n",
+        "0",
+        "--format",
+        "json",
+        fastq.to_str().unwrap(),
+    ]);
+    fs::remove_dir_all(root).unwrap();
+    result
+}
+
+fn localization_offsets(result: &Value, metric: &str) -> std::collections::BTreeMap<String, u64> {
+    metric_value(result, "observed", metric)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["key"].as_str().unwrap().to_owned(),
+                item["value"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn test_localization_reports_both_orientations_in_original_fastq_coordinates() {
+    // AAGC -> GCTT. A whole-read RC moves each motif as well as changing its bases.
+    for (strand, read, fixed_offset, barcode_offset) in [
+        ("pos", "NNGCTTGCTTNN", 4, -4),
+        ("neg", "NNAAGCAAGCNN", -4, 4),
+    ] {
+        for command in ["fixed", "onlist", "check"] {
+            let report = localization_report(command, strand, "AAGC", &[read]);
+            for (check, region, offset) in [
+                ("fixed", "target", fixed_offset),
+                ("onlist", "barcode", barcode_offset),
+            ] {
+                if command != "check" && command != check {
+                    continue;
+                }
+                let result = find_result(&report, |r| {
+                    r["check"] == check && r["regions"][0] == region
+                });
+                let observed = |name| metric_value(result, "observed", name);
+                // Both locations match the same list/motif, so nearest is actually
+                // at zero; the all-hit histogram preserves the reflected location.
+                let opposite = localization_offsets(result, "reverse_complement_offset_histogram");
+                assert_eq!(opposite["+0"], 1);
+                assert_eq!(opposite[&format!("{offset:+}")], 1);
+                assert_eq!(
+                    localization_offsets(result, "reverse_complement_read_offset_histogram")["+0"],
+                    1
+                );
+                assert_eq!(observed("reverse_complement_multi_hit_count"), 1);
+                assert_eq!(observed("orientation_match_counts")[1]["count"], 1);
+                assert_eq!(observed("absent_count"), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_localization_distinguishes_shift_local_flip_no_hit_and_multiple_hits() {
+    let reads = [
+        "NNNAAGCNNNNN", // +1
+        "NAAGCNNNNNNN", // -1
+        "NNGCTTNNNNNN", // local reverse complement, zero offset
+        "NNNNNNNNNNNN", // neither
+        "AAGCAAGCNNNN", // equal distance: earlier wins
+        "NNAA",         // truncated motif, not an exact hit
+        "NNAAGCGCTTNN", // both orientations at different positions
+    ];
+    let report = localization_report("check", "pos", "AAGC", &reads);
+    let fixed = find_result(&report, |r| {
+        r["check"] == "fixed" && r["regions"][0] == "target"
+    });
+    let observed = |name| metric_value(fixed, "observed", name);
+    assert_eq!(
+        observed("read_offset_histogram"),
+        &serde_json::json!([{"key": "-2", "value": 1}, {"key": "-1", "value": 1}, {"key": "+0", "value": 1}, {"key": "+1", "value": 1}])
+    );
+    assert_eq!(
+        observed("reverse_complement_read_offset_histogram"),
+        &serde_json::json!([{"key": "+0", "value": 1}, {"key": "+4", "value": 1}])
+    );
+    assert_eq!(observed("multi_hit_count"), 1);
+    assert_eq!(observed("short_read_count"), 1);
+    let counts = observed("orientation_match_counts")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["count"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(counts, vec![3, 1, 1, 2]);
+}
+
+#[test]
+fn test_palindromic_fixed_and_onlist_hits_are_not_assigned_one_orientation() {
+    for strand in ["pos", "neg"] {
+        let report = localization_report("check", strand, "ATAT", &["NNATATATATNN"]);
+        for (check, region) in [("fixed", "target"), ("onlist", "barcode")] {
+            let result = find_result(&report, |r| {
+                r["check"] == check && r["regions"][0] == region
+            });
+            assert_eq!(
+                metric_value(result, "observed", "orientation_match_counts")[2]["count"],
+                1
+            );
+            assert_eq!(
+                metric_value(result, "observed", "read_offset_histogram"),
+                metric_value(
+                    result,
+                    "observed",
+                    "reverse_complement_read_offset_histogram"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn test_localization_maps_single_reverse_hits_back_from_both_read_strands() {
+    for (strand, read, fixed_offset, barcode_offset) in [
+        ("pos", "NNNNNNGCTTNN", 4, 0),
+        ("pos", "NNGCTTNNNNNN", 0, -4),
+        ("neg", "NNNNNNAAGCNN", 0, 4),
+        ("neg", "NNAAGCNNNNNN", -4, 0),
+    ] {
+        let report = localization_report("check", strand, "AAGC", &[read]);
+        for (check, region, offset) in [
+            ("fixed", "target", fixed_offset),
+            ("onlist", "barcode", barcode_offset),
+        ] {
+            let result = find_result(&report, |r| {
+                r["check"] == check && r["regions"][0] == region
+            });
+            assert_eq!(
+                localization_offsets(result, "reverse_complement_read_offset_histogram"),
+                std::collections::BTreeMap::from([(format!("{offset:+}"), 1)])
+            );
+            assert_eq!(
+                metric_value(result, "observed", "reverse_complement_multi_hit_count"),
+                0
+            );
+        }
+    }
+}
+
 fn manifest_dir() -> &'static str {
     env!("CARGO_MANIFEST_DIR")
 }
@@ -174,6 +387,7 @@ fn test_check_json_aggregates_core_checks() {
     assert!(checks.contains(&"length"));
     assert!(checks.contains(&"coverage"));
     assert!(checks.contains(&"quality"));
+    assert!(checks.contains(&"composition"));
     assert!(checks.contains(&"overlap"));
     assert!(checks.contains(&"primer"));
     assert!(checks.contains(&"fixed"));
@@ -278,6 +492,8 @@ fn test_check_json_does_not_pass_without_reads() {
     let random = find_result(&parsed, |result| result["check"] == "random");
     assert!(metric_value(random, "observed", "sequence_entropy_bits").is_null());
     assert!(metric_value(random, "observed", "sequence_entropy_fraction").is_null());
+    assert!(metric_value(random, "observed", "uniform_expected_entropy_bits").is_null());
+    assert!(metric_value(random, "observed", "sequence_entropy_uniform_ratio").is_null());
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -476,12 +692,36 @@ observed:
     -1 1 count
     +0 3 count
     +2 1 count
+  - read_offset_histogram:
+    +0 3 count
+    +2 1 count
+  - aligned_fraction: 0.6 fraction
+  - displaced_count: 1 count
+  - displaced_fraction: 0.2 fraction
   - absent_count: 1 count
+  - absent_fraction: 0.2 fraction
   - multi_hit_count: 1 count
   - top_nonmatching_sequences:
     - count=1 sequence=AC
+  - orientation_match_counts:
+    - count=2 orientation=expected_only
+    - count=0 orientation=reverse_complement_only
+    - count=2 orientation=both
+    - count=1 orientation=neither
+  - reverse_complement_offset_histogram:
+    +2 2 count
+  - reverse_complement_read_offset_histogram:
+    +2 2 count
+  - reverse_complement_multi_hit_count: 0 count
 "#;
 
+    let expected = expected.replace(
+        "spec: tests/fixtures/synthetic/spec.yaml",
+        &format!(
+            "spec: {}/tests/fixtures/synthetic/spec.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        ),
+    );
     assert_eq!(observed, expected);
 }
 
@@ -511,6 +751,25 @@ fn test_onlist_json_synthetic_reports_offlist_sequences() {
     assert_eq!(metric_value(onlist, "observed", "short_read_count"), 1);
     assert_eq!(metric_value(onlist, "observed", "exact_onlist_count"), 3);
     assert_eq!(metric_value(onlist, "observed", "offlist_count"), 1);
+    let offsets = metric_value(onlist, "observed", "offset_histogram")
+        .as_array()
+        .unwrap();
+    assert_eq!(offsets.len(), 1);
+    assert_eq!(offsets[0]["key"], "+0");
+    assert_eq!(offsets[0]["value"], 3);
+    let read_offsets = metric_value(onlist, "observed", "read_offset_histogram")
+        .as_array()
+        .unwrap();
+    assert_eq!(read_offsets.len(), 1);
+    assert_eq!(read_offsets[0]["key"], "+0");
+    assert_eq!(read_offsets[0]["value"], 3);
+    assert_eq!(metric_value(onlist, "observed", "aligned_fraction"), 0.6);
+    assert_eq!(metric_value(onlist, "observed", "displaced_count"), 0);
+    assert_eq!(metric_value(onlist, "observed", "displaced_fraction"), 0.0);
+    assert_eq!(metric_value(onlist, "observed", "absent_count"), 2);
+    assert_eq!(metric_value(onlist, "observed", "absent_fraction"), 0.4);
+    assert_eq!(metric_value(onlist, "observed", "multi_hit_count"), 0);
+    assert_eq!(metric_value(onlist, "observed", "multi_hit_fraction"), 0.0);
     assert!(has_assessment(onlist, "offlist_sequences_detected"));
 }
 
@@ -1734,6 +1993,29 @@ fn test_random_json_reports_finite_sample_sequence_entropy() {
             .abs()
             < 1e-9
     );
+    let uniform_expected = metric_value(umi, "observed", "uniform_expected_entropy_bits")
+        .as_f64()
+        .unwrap();
+    assert!(uniform_expected > 1.5);
+    assert!(uniform_expected < 2.0);
+    assert!(
+        (metric_value(umi, "observed", "sequence_entropy_uniform_ratio")
+            .as_f64()
+            .unwrap()
+            - 1.5 / uniform_expected)
+            .abs()
+            < 1e-9
+    );
+    let entropy_by_offset = metric_value(umi, "observed", "sequence_entropy_fraction_by_offset")
+        .as_array()
+        .unwrap();
+    let nominal_entropy = entropy_by_offset
+        .iter()
+        .find(|value| value["key"] == "+0")
+        .unwrap()["value"]
+        .as_f64()
+        .unwrap();
+    assert!((nominal_entropy - 0.75).abs() < 1e-9);
     assert_eq!(
         metric_value(umi, "observed", "top_sequences")[0]["sequence"],
         "AA"
@@ -1818,11 +2100,15 @@ fn test_quality_json_reports_region_specific_phred_metrics() {
     assert_eq!(metric_value(barcode, "observed", "sampled_count"), 5);
     assert_eq!(metric_value(barcode, "observed", "covered_count"), 4);
     assert_eq!(metric_value(barcode, "observed", "short_read_count"), 1);
-    assert_eq!(metric_value(barcode, "observed", "base_count"), 16);
-    assert_eq!(metric_value(barcode, "observed", "mean_phred"), 32.5);
+    // Four full regions contribute 520 Phred points; the short read adds two Q0 bases.
+    assert_eq!(metric_value(barcode, "observed", "base_count"), 18);
+    assert_eq!(
+        metric_value(barcode, "observed", "mean_phred"),
+        520.0 / 18.0
+    );
     assert_eq!(
         metric_value(barcode, "observed", "observed_minimum_phred"),
-        10
+        0
     );
     assert_eq!(
         metric_value(barcode, "observed", "observed_maximum_phred"),
@@ -1830,11 +2116,11 @@ fn test_quality_json_reports_region_specific_phred_metrics() {
     );
     assert_eq!(
         metric_value(barcode, "observed", "low_quality_base_count"),
-        4
+        6
     );
     assert_eq!(
         metric_value(barcode, "observed", "low_quality_base_fraction"),
-        0.25
+        6.0 / 18.0
     );
     assert_eq!(
         metric_value(barcode, "observed", "position_quality")[0]["region_position"],
@@ -1846,7 +2132,7 @@ fn test_quality_json_reports_region_specific_phred_metrics() {
     );
     assert_eq!(
         metric_value(barcode, "observed", "position_quality")[0]["mean_phred"],
-        32.5
+        26.0
     );
     assert!(has_assessment(barcode, "region_quality_below_threshold"));
 
@@ -1868,7 +2154,7 @@ fn test_quality_policy_is_configurable_in_check() {
         "--format",
         "json",
         "--maximum-low-quality-fraction",
-        "0.25",
+        "0.4",
         "-s",
         "tests/fixtures/synthetic/spec.yaml",
         "-m",
@@ -1883,7 +2169,7 @@ fn test_quality_policy_is_configurable_in_check() {
     });
     assert_eq!(
         metric_value(barcode, "expected", "maximum_low_quality_fraction"),
-        0.25
+        0.4
     );
     assert!(has_assessment(barcode, "region_quality_within_threshold"));
 }
@@ -1951,8 +2237,8 @@ fn test_scanner_rejects_records_without_fastq_scores_for_all_commands() {
         fasta.to_str().unwrap(),
     ]);
 
-    assert!(quality_stderr.contains("has no FASTQ quality scores"));
-    assert!(length_stderr.contains("has no FASTQ quality scores"));
+    assert!(quality_stderr.contains("expected FASTQ @ header"));
+    assert!(length_stderr.contains("expected FASTQ @ header"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -2004,7 +2290,17 @@ fn test_fixed_json_reverse_complements_sequence_on_negative_strand() {
     assert_eq!(offset_histogram.len(), 1);
     assert_eq!(offset_histogram[0]["key"], "+0");
     assert_eq!(offset_histogram[0]["value"], 3);
+    let read_offset_histogram = metric_value(target, "observed", "read_offset_histogram")
+        .as_array()
+        .unwrap();
+    assert_eq!(read_offset_histogram.len(), 1);
+    assert_eq!(read_offset_histogram[0]["key"], "+0");
+    assert_eq!(read_offset_histogram[0]["value"], 3);
+    assert_eq!(metric_value(target, "observed", "aligned_fraction"), 1.0);
+    assert_eq!(metric_value(target, "observed", "displaced_count"), 0);
+    assert_eq!(metric_value(target, "observed", "displaced_fraction"), 0.0);
     assert_eq!(metric_value(target, "observed", "absent_count"), 0);
+    assert_eq!(metric_value(target, "observed", "absent_fraction"), 0.0);
     assert_eq!(metric_value(target, "observed", "multi_hit_count"), 0);
 }
 
@@ -2339,4 +2635,63 @@ fn test_report_command_rejects_invalid_report_json() {
 
     let _ = fs::remove_file(report_json);
     let _ = fs::remove_file(report_html);
+}
+
+#[test]
+fn version_refuses_to_overwrite_its_spec_or_an_existing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("spec.yaml");
+    let original = fs::read("tests/fixtures/synthetic/spec.yaml").unwrap();
+    fs::write(&spec, &original).unwrap();
+    for destination in [&spec, &dir.path().join("version.json")] {
+        if destination != &spec {
+            fs::write(destination, b"existing output").unwrap();
+        }
+        let before = fs::read(destination).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_seqcheck"))
+            .args(["version", "--format", "json", "-s"])
+            .arg(&spec)
+            .arg("-o")
+            .arg(destination)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to overwrite"));
+        assert_eq!(fs::read(destination).unwrap(), before);
+    }
+    assert_eq!(fs::read(spec).unwrap(), original);
+}
+
+#[test]
+fn invalid_numeric_policies_are_cli_errors_before_opening_inputs() {
+    for (command, option, values) in [
+        ("inspect", "--minimum-phred", vec!["94", "256", "-1"]),
+        (
+            "quality",
+            "--maximum-low-quality-fraction",
+            vec!["NaN", "inf", "1.01", "-0.1"],
+        ),
+        (
+            "overlap",
+            "--maximum-overlap-mismatch-fraction",
+            vec!["NaN", "2"],
+        ),
+        (
+            "check",
+            "--minimum-overlap-comparable-fraction",
+            vec!["inf", "-0.1"],
+        ),
+    ] {
+        for value in values {
+            let out = Command::new(env!("CARGO_BIN_EXE_seqcheck"))
+                .args([command, "-s", "missing.yaml", "-m", "rna"])
+                .arg(format!("{option}={value}"))
+                .arg("missing.fastq")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{command} {option} {value}");
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(option));
+        }
+    }
 }

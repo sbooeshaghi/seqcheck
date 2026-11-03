@@ -14,7 +14,8 @@
       0.001,
       0.01,
       0.05,
-      0.1
+      0.1,
+      0.2
     ],
     "seeds": [
       101,
@@ -538,6 +539,45 @@
           "absent_fraction",
           "forward_hit_positions",
           "reverse_complement_hit_positions"
+        ],
+        "localization": [
+          "file",
+          "read",
+          "region"
+        ]
+      }
+    },
+    {
+      "operator_id": "D05",
+      "name": "insert_bases_at_region_boundary",
+      "layer": "read",
+      "stochastic": true,
+      "variants": [
+        "single_base_insertion",
+        "two_base_insertion"
+      ],
+      "applicability": {
+        "required": [
+          "covered_insertion_position",
+          "projected_random_fixed_or_onlist_region_at_or_after_insertion"
+        ]
+      },
+      "mutation": "insert_one_or_two_bases_at_a_read_prefix_or_internal_region_boundary_and_drop_the_same_number_of_terminal_bases_to_preserve_read_length",
+      "expected_seqspec_check": "not_applicable",
+      "target": {
+        "process_outcome": "success",
+        "checks": [
+          "fixed",
+          "onlist"
+        ],
+        "assessment_codes": [
+          "fixed_exact_match_partial",
+          "fixed_exact_match_absent",
+          "offlist_sequences_detected"
+        ],
+        "metric_names": [
+          "exact_match_fraction",
+          "exact_onlist_fraction"
         ],
         "localization": [
           "file",

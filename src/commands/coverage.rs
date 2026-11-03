@@ -1,7 +1,5 @@
-use crate::context::{load_resolved_inputs, ExpectedRegion, LoadedInputs};
-use crate::report::{
-    input_check_result, write_report, AssessmentType, AtomicResult, Report, ResultBuilder,
-};
+use crate::context::{ExpectedRegion, LoadedInputs};
+use crate::report::{input_check_result, AssessmentType, AtomicResult, Report, ResultBuilder};
 use crate::scan::{is_region_covered, run_collector, FastqCollector, FastqRecord};
 use crate::CommonMetricArgs;
 use anyhow::Result;
@@ -46,30 +44,25 @@ pub(crate) struct CoverageCollector {
     read_id: String,
     expected_regions: Vec<ExpectedRegion>,
     expected_stop: usize,
+    full_geometry_known: bool,
     coordinates: Vec<seqspec::region::RegionCoordinate>,
     state: CoverageState,
 }
 
 pub fn run(args: &CoverageArgs) -> Result<()> {
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
     let mut report = Report::new(
         "coverage",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
     report
         .results
-        .extend(collect_results(&loaded, args.common.n_reads)?);
+        .extend(collect_results(&loaded, args.common.input.n_reads)?);
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }
 
 pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<AtomicResult>> {
@@ -93,6 +86,7 @@ impl CoverageCollector {
             read_id: input.read.read_id.clone(),
             expected_regions: input.expected_regions(),
             expected_stop: input.expected_stop(),
+            full_geometry_known: input.indeterminate_regions.is_empty(),
             coordinates: input.coordinates.clone(),
             state: CoverageState {
                 full_read_coverage_count: 0,
@@ -153,7 +147,10 @@ impl FastqCollector for CoverageCollector {
             regions,
         };
 
-        let mut results = vec![build_file_coverage_result(&summary)];
+        let mut results = Vec::new();
+        if self.full_geometry_known {
+            results.push(build_file_coverage_result(&summary));
+        }
         for region in &summary.regions {
             results.push(build_region_coverage_result(&summary, region));
         }

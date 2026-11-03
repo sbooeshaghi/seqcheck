@@ -309,9 +309,9 @@ class BuildPerturbationCasesTests(unittest.TestCase):
         by_operator = {record["operator_id"]: record for record in records}
         self.assertTrue(first["valid"])
         self.assertTrue(validation["valid"])
-        self.assertEqual(validation["counts"]["records"], 14)
-        self.assertEqual(validation["counts"]["applicable"], 10)
-        self.assertEqual(len(rows), 14)
+        self.assertEqual(validation["counts"]["records"], 15)
+        self.assertEqual(validation["counts"]["applicable"], 11)
+        self.assertEqual(len(rows), 15)
         self.assertFalse(by_operator["S02"]["applicable"])
         self.assertFalse(by_operator["S03"]["applicable"])
         self.assertFalse(by_operator["S06"]["applicable"])
@@ -324,6 +324,11 @@ class BuildPerturbationCasesTests(unittest.TestCase):
         self.assertEqual(by_operator["S09"]["target"]["region_ids"], ["barcode"])
         self.assertEqual(by_operator["D01"]["target"]["region_ids"], ["cdna"])
         self.assertEqual(by_operator["D04"]["target"]["region_ids"], ["primer"])
+        self.assertEqual(
+            by_operator["D05"]["target"]["region_ids"],
+            ["linker", "umi", "cdna"],
+        )
+        self.assertEqual(by_operator["D05"]["target"]["details"]["target_position"], 4)
         self.assertEqual(
             by_operator["S09"]["target"]["regions"][0]["resource"]["sha256"],
             onlist_sha256,

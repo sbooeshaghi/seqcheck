@@ -1,8 +1,6 @@
-use crate::context::{load_resolved_inputs, LoadedInputs};
-use crate::report::{
-    input_check_result, write_report, AssessmentType, AtomicResult, Report, ResultBuilder,
-};
-use crate::scan::{extract_region_slice, run_collector, FastqCollector, FastqRecord};
+use crate::context::LoadedInputs;
+use crate::report::{input_check_result, AssessmentType, AtomicResult, Report, ResultBuilder};
+use crate::scan::{region_start, region_stop, run_collector, FastqCollector, FastqRecord};
 use crate::CommonMetricArgs;
 use anyhow::{bail, Result};
 
@@ -23,6 +21,7 @@ pub struct QualityPolicyArgs {
     #[arg(
         long,
         default_value_t = 20,
+        value_parser = clap::value_parser!(u8).range(0..=93),
         help = "Phred score below which a base is counted as low quality",
         value_name = "PHRED"
     )]
@@ -31,7 +30,8 @@ pub struct QualityPolicyArgs {
     #[arg(
         long,
         default_value_t = 0.1,
-        help = "Largest allowed fraction of bases below --minimum-phred in a region or at one region position",
+        value_parser = crate::parse_fraction,
+        help = "Maximum low-quality fraction; check/quality also test each region position",
         value_name = "FRACTION"
     )]
     pub maximum_low_quality_fraction: f64,
@@ -53,6 +53,7 @@ struct QualityRegionState {
     maximum_phred: Option<u8>,
     low_quality_base_count: usize,
     position_score_sums: Vec<u64>,
+    position_base_counts: Vec<usize>,
     position_low_quality_counts: Vec<usize>,
 }
 
@@ -79,25 +80,19 @@ pub fn run(args: &QualityArgs) -> Result<()> {
         args.policy.minimum_phred,
         args.policy.maximum_low_quality_fraction,
     )?;
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
     let mut report = Report::new(
         "quality",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
     report
         .results
-        .extend(collect_results(&loaded, args.common.n_reads, policy)?);
+        .extend(collect_results(&loaded, args.common.input.n_reads, policy)?);
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }
 
 pub(crate) fn collect_results(
@@ -145,6 +140,7 @@ impl QualityCollector {
             .iter()
             .map(|region| QualityRegionState {
                 position_score_sums: vec![0; region_length(region)],
+                position_base_counts: vec![0; region_length(region)],
                 position_low_quality_counts: vec![0; region_length(region)],
                 ..QualityRegionState::default()
             })
@@ -165,12 +161,17 @@ impl FastqCollector for QualityCollector {
 
     fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
         for (idx, region) in self.regions.iter().enumerate() {
-            let Some(observed) = extract_region_slice(record.quality, region) else {
+            if record.len() < region_stop(region) {
                 self.state[idx].short_read_count += 1;
+            } else {
+                self.state[idx].covered_count += 1;
+            }
+            let Some(observed) = record
+                .quality
+                .get(region_start(region)..region_stop(region).min(record.len()))
+            else {
                 continue;
             };
-
-            self.state[idx].covered_count += 1;
             for (position, encoded) in observed.bytes().enumerate() {
                 let score = encoded - PHRED_OFFSET;
                 self.state[idx].base_count += 1;
@@ -190,6 +191,7 @@ impl FastqCollector for QualityCollector {
                     self.state[idx].position_low_quality_counts[position] += 1;
                 }
                 self.state[idx].position_score_sums[position] += u64::from(score);
+                self.state[idx].position_base_counts[position] += 1;
             }
         }
 
@@ -232,13 +234,14 @@ fn build_quality_result(
         .zip(state.position_low_quality_counts.iter())
         .enumerate()
         .filter_map(|(position, (score_sum, low_quality_count))| {
-            mean(*score_sum, state.covered_count).map(|mean_phred| PositionQuality {
+            let base_count = state.position_base_counts[position];
+            mean(*score_sum, base_count).map(|mean_phred| PositionQuality {
                 region_position: position + 1,
                 read_position: read_start + position + 1,
-                base_count: state.covered_count,
+                base_count,
                 mean_phred,
                 low_quality_base_count: *low_quality_count,
-                low_quality_base_fraction: *low_quality_count as f64 / state.covered_count as f64,
+                low_quality_base_fraction: *low_quality_count as f64 / base_count as f64,
             })
         })
         .collect::<Vec<_>>();
@@ -377,11 +380,11 @@ fn build_quality_result(
             expected_ids,
             observed_ids,
         );
-    } else if state.covered_count == 0 {
+    } else if state.base_count == 0 {
         result.assessment(
             AssessmentType::Warning,
             "region_not_covered",
-            "No sampled read covers this region; region quality could not be checked.",
+            "No sampled read contains bases in this region; region quality could not be checked.",
             expected_ids,
             observed_ids,
         );

@@ -71,6 +71,21 @@ pub fn find_all_exact_hits(sequence: &str, pattern: &str) -> Vec<usize> {
     hits
 }
 
+pub fn closest_offset(offsets: &[i64]) -> Option<i64> {
+    offsets
+        .iter()
+        .copied()
+        .min_by_key(|offset| (offset.unsigned_abs(), *offset))
+}
+
+pub fn format_signed_offset(offset: i64) -> String {
+    if offset >= 0 {
+        format!("+{offset}")
+    } else {
+        offset.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +99,14 @@ mod tests {
     fn test_find_all_exact_hits_returns_overlapping_hits() {
         let hits = find_all_exact_hits("AAAA", "AA");
         assert_eq!(hits, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn test_closest_offset_prefers_zero_then_the_earlier_equal_distance_hit() {
+        assert_eq!(closest_offset(&[-1, 0, 2]), Some(0));
+        assert_eq!(closest_offset(&[-2, 2]), Some(-2));
+        assert_eq!(closest_offset(&[3, -1]), Some(-1));
+        assert_eq!(closest_offset(&[]), None);
     }
 
     #[test]

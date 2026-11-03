@@ -6,7 +6,7 @@
   const meta = report.meta || {};
   const results = report.results || [];
   const app = document.getElementById("app");
-  const SEV = { error: 0, warning: 1, interpretation: 2, pass: 3 };
+  const SEV = { error: 0, warning: 1, interpretation: 2, unassessed: 3, pass: 4 };
   const repositoryUrl = window.SEQCHECK_REPOSITORY || "https://github.com/sbooeshaghi/seqcheck";
   const seqcheckVersion = window.SEQCHECK_VERSION || "";
   const reportInputPath = window.SEQCHECK_REPORT_INPUT || "report.json";
@@ -32,7 +32,11 @@
   function escAttr(value) {
     const div = document.createElement("div");
     div.textContent = value == null ? "" : String(value);
-    return div.innerHTML;
+    return div.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  function shellQuote(value) {
+    return "'" + String(value).replace(/'/g, "'\\''") + "'";
   }
 
   function fmtVal(value) {
@@ -49,9 +53,10 @@
   }
 
   function worstSev(assessments) {
+    if (!assessments || !assessments.length) return "unassessed";
     let worst = "pass";
     for (const assessment of assessments || []) {
-      const candidate = assessment.type || "pass";
+      const candidate = assessment.type || "unassessed";
       if (severityRank(candidate) < severityRank(worst)) {
         worst = candidate;
       }
@@ -124,12 +129,17 @@
     if (typeof meta.requested_reads === "number") {
       args.push("-n", String(meta.requested_reads));
     }
+    if (meta.command === "cut" || meta.command === "hist") {
+      const regions = [...new Set(results.filter((result) => result.check === meta.command)
+        .flatMap((result) => result.regions || []))];
+      if (regions.length === 1) args.push("-r", regions[0]);
+    }
     suppliedInputPaths().forEach((path) => args.push(path));
-    return args.join(" ");
+    return args.map(shellQuote).join(" ");
   }
 
   function buildReportInvocation() {
-    return ["seqcheck", "report", "-i", reportInputPath, "-o", reportOutputPath].join(" ");
+    return ["seqcheck", "report", "-i", reportInputPath, "-o", reportOutputPath].map(shellQuote).join(" ");
   }
 
   function renderMetricItem(item) {
@@ -155,6 +165,16 @@
       return html;
     }
     if (data.kind === "records") {
+      if (item.name === "structure_patterns" && Array.isArray(data.value)) {
+        const rows = data.value;
+        let html = `<div class="sc-row"><strong>Read structure patterns</strong><span>Top ${Math.min(10, rows.length)} of ${rows.length}</span></div>`;
+        html += '<div class="tbl-wrap"><table class="dtbl"><thead><tr><th>Reads</th><th>Fraction</th><th>Observed structure</th></tr></thead><tbody>';
+        rows.slice(0, 10).forEach((row) => {
+          html += `<tr><td>${fmtVal(row.count)}</td><td>${row.fraction == null ? "n/a" : esc((100 * row.fraction).toFixed(2) + "%")}</td><td>${esc(row.description)}<details><summary>Pattern ID and example</summary><code>${esc(row.id)}</code><br>${esc(row.example?.name)}; record ${fmtVal(row.example?.record_index)}</details></td></tr>`;
+        });
+        html += '</tbody></table></div><p>No exact hit is not a deletion call. Ambiguous candidates are not assigned. All counted patterns are retained in the report JSON.</p>';
+        return html;
+      }
       if (!data.value || !data.value.length) {
         return `<div class="sc-row"><span class="sc-name">${esc(item.name)}</span><span class="sc-val val-null">empty</span></div>`;
       }
@@ -389,7 +409,6 @@
     const barH = 22;
     const svgW = molW + pad.left + pad.right;
     const bpScale = molW / Math.max(totalBp, 1);
-    const minPx = 18;
     const groupGap = 12;
     const groupHeight = 8;
     const groupLevels = groupRegions.length
@@ -398,29 +417,9 @@
     const groupTrackTop = barY - groupLevels * groupGap - 4;
     const rects = [];
 
-    let rawWidths = leafRegions.map((region) => region.len * bpScale);
-    let deficit = 0;
-    rawWidths = rawWidths.map((px) => {
-      if (px < minPx) {
-        deficit += minPx - px;
-        return minPx;
-      }
-      return px;
-    });
-    if (deficit > 0) {
-      const shrinkTotal = rawWidths
-        .filter((px) => px > minPx)
-        .reduce((sum, px) => sum + px, 0);
-      if (shrinkTotal > 0) {
-        rawWidths = rawWidths.map((px) =>
-          px > minPx ? px - deficit * (px / shrinkTotal) : px,
-        );
-      }
-    }
-
     let currentX = pad.left;
-    leafRegions.forEach((region, index) => {
-      const width = rawWidths[index];
+    leafRegions.forEach((region) => {
+      const width = region.len * bpScale;
       rects.push({ ...region, x: currentX, w: width });
       currentX += width;
     });
@@ -448,9 +447,9 @@
       const width = Math.max(bpToX(region.bp_end) - x, 1);
       const y = groupTrackTop + (region.depth || 0) * groupGap;
       const selectedClass = regionIsSelected(region, selection) ? " selected" : "";
-      svg += `<rect class="group-rect${selectedClass}" data-kind="region" data-modality="${esc(
+      svg += `<rect class="group-rect${selectedClass}" data-kind="region" data-modality="${escAttr(
         libData.modality,
-      )}" data-id="${esc(region.region_id)}" x="${x}" y="${y}" width="${width}" height="${groupHeight}" rx="2" />`;
+      )}" data-id="${escAttr(region.region_id)}" x="${x}" y="${y}" width="${width}" height="${groupHeight}" rx="2" />`;
       if (width > 42) {
         svg += `<text class="group-label" x="${x + 3}" y="${y - 2}">${esc(region.name)}</text>`;
       }
@@ -458,9 +457,9 @@
 
     rects.forEach((region) => {
       const selectedClass = regionIsSelected(region, selection) ? " selected" : "";
-      svg += `<rect class="region-rect${selectedClass}" data-kind="region" data-modality="${esc(
+      svg += `<rect class="region-rect${selectedClass}" data-kind="region" data-modality="${escAttr(
         libData.modality,
-      )}" data-id="${esc(region.region_id)}" x="${region.x}" y="${barY}" width="${region.w}" height="${barH}" rx="2" fill="${seqTypeColor(
+      )}" data-id="${escAttr(region.region_id)}" x="${region.x}" y="${barY}" width="${region.w}" height="${barH}" rx="2" fill="${seqTypeColor(
         region.sequence_type,
       )}" stroke="${seqTypeStroke(region.sequence_type)}" stroke-width="0.5"/>`;
     });
@@ -493,9 +492,9 @@
         selection && selection.kind === "read" && selection.id === read.read_id
           ? " selected"
           : "";
-      const groupAttrs = `class="read-group${selectedClass}" data-kind="read" data-modality="${esc(
+      const groupAttrs = `class="read-group${selectedClass}" data-kind="read" data-modality="${escAttr(
         libData.modality,
-      )}" data-id="${esc(read.read_id)}"`;
+      )}" data-id="${escAttr(read.read_id)}"`;
 
       if (above) {
         const y = yBase;
@@ -537,7 +536,8 @@
     });
 
     const svgH = Math.max(negY + 10, barY + barH + 50);
-    return `<svg class="mol-svg" viewBox="0 0 ${svgW} ${svgH}" width="100%" xmlns="http://www.w3.org/2000/svg">${svg}</svg>`;
+    const svgTop = Math.min(0, groupTrackTop - 16, posY);
+    return `<svg class="mol-svg" viewBox="0 ${svgTop} ${svgW} ${svgH - svgTop}" width="100%" xmlns="http://www.w3.org/2000/svg">${svg}</svg>`;
   }
 
   function selectorRow(config) {
@@ -556,9 +556,9 @@
     const marker = kind === "region" ? (hasChildren ? "\u25a1" : "\u2022") : "\u2192";
     const typeClass = nodeType ? ` ${nodeType}` : "";
 
-    return `<button class="selector-row${active ? " active" : ""}${typeClass}" data-kind="${esc(
+    return `<button class="selector-row${active ? " active" : ""}${typeClass}" data-kind="${escAttr(
       kind,
-    )}" data-modality="${esc(libData.modality)}" data-id="${esc(id)}"><span class="selector-main"><span class="selector-label-line" style="padding-left:${padding}px"><span class="selector-marker">${marker}</span><span class="selector-label">${esc(
+    )}" data-modality="${escAttr(libData.modality)}" data-id="${escAttr(id)}"><span class="selector-main"><span class="selector-label-line" style="padding-left:${padding}px"><span class="selector-marker">${marker}</span><span class="selector-label">${esc(
       label,
     )}</span></span>${
       sub
@@ -828,7 +828,7 @@
         return left.index - right.index;
       });
 
-    const counts = { error: 0, warning: 0, interpretation: 0, pass: 0 };
+    const counts = { error: 0, warning: 0, interpretation: 0, unassessed: 0, pass: 0 };
     sorted.forEach((entry) => {
       counts[worstSev(entry.result.assessment || [])] += 1;
     });
@@ -841,7 +841,7 @@
         <span class="sep">|</span>
         <span class="l">modality</span> ${esc(meta.modality)}
         <span class="sep">|</span>
-        <span class="l">reads sampled</span> ${(meta.requested_reads || 0).toLocaleString()}
+        <span class="l">requested reads per file</span> ${meta.requested_reads === 0 ? "all" : (meta.requested_reads ?? "unknown").toLocaleString()}
         <span class="sep">|</span>
         <span class="l">schema</span> ${esc(report.report_schema_version)}
         <span class="sep">|</span>
@@ -858,9 +858,9 @@
         <div class="run-row"><span class="run-key">tool</span><span class="run-value"><a class="inline-link" href="${esc(repositoryUrl)}" target="_blank" rel="noreferrer">seqcheck</a>${seqcheckVersion ? " " + esc(seqcheckVersion) : ""}</span></div>
         <div class="run-row"><span class="run-key">report</span><span class="run-value">Generated from <span style="font-family:var(--mono)">${esc(meta.command || "check")}</span> JSON output.</span></div>
         <div class="run-row"><span class="run-key">source</span><span class="run-value"><a class="inline-link" href="${esc(repositoryUrl)}" target="_blank" rel="noreferrer">${esc(repositoryUrl)}</a></span></div>
-        <div class="run-row"><span class="run-key">check</span><span class="run-value">Command used to create the JSON report.</span></div>
+        <div class="run-row"><span class="run-key">check</span><span class="run-value">Partial command reconstructed from metadata. Additional options, including QC thresholds and auth profiles, are not recorded.</span></div>
         <div class="run-command">${esc(invocation)}</div>
-        <div class="run-row"><span class="run-key">report</span><span class="run-value">Command used to generate this HTML file.</span></div>
+        <div class="run-row"><span class="run-key">report</span><span class="run-value">Example rendering command; a spec override is not recorded.</span></div>
         <div class="run-command">${esc(reportInvocation)}</div>
       </div>
     </div>`;
@@ -884,6 +884,7 @@
       ["error", "err"],
       ["warning", "wrn"],
       ["interpretation", "int"],
+      ["unassessed", "int"],
       ["pass", "pas"],
     ].forEach(([severity, className]) => {
       const count = counts[severity] || 0;

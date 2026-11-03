@@ -230,8 +230,19 @@ impl AuthProfile {
     fn matches_host(&self, host: &str) -> bool {
         self.hosts
             .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(host))
+            .any(|candidate| canonical_profile_host(candidate).as_deref() == Some(host))
     }
+}
+
+fn canonical_profile_host(host: &str) -> Option<String> {
+    let host = host.trim_matches(['[', ']']);
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return Some(address.to_string());
+    }
+    if host.is_empty() || host.contains(['/', '\\', '?', '#', '@', ':', '%']) {
+        return None;
+    }
+    host_from_url(&format!("https://{host}/")).ok()
 }
 
 impl RemoteAccess {
@@ -270,16 +281,17 @@ impl RemoteAccess {
     where
         F: FnOnce(Box<dyn IoRead>) -> Result<T>,
     {
+        let url = reqwest::Url::parse(url).context("invalid remote URL")?;
         let credentials = self
             .registry
-            .resolve_credentials(url, self.selected_profile.as_deref())?;
+            .resolve_credentials(url.as_str(), self.selected_profile.as_deref())?;
 
         let client = Client::builder()
             .user_agent(REMOTE_USER_AGENT)
             .build()
             .with_context(|| format!("failed to build HTTP client for '{}'", url))?;
 
-        let mut request = client.get(url);
+        let mut request = client.get(url.clone());
         if let Some(credentials) = credentials {
             request = request.basic_auth(credentials.username, Some(credentials.password));
         }
@@ -310,10 +322,10 @@ impl RemoteAccess {
 fn summarize_http_body(body: &str) -> String {
     let compact = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let limit = 200;
-    if compact.len() <= limit {
+    if compact.chars().count() <= limit {
         compact
     } else {
-        format!("{}...", &compact[..limit])
+        format!("{}...", compact.chars().take(limit).collect::<String>())
     }
 }
 
@@ -420,32 +432,12 @@ fn read_config_file(path: &PathBuf) -> Result<AuthConfigFile> {
 }
 
 fn host_from_url(url: &str) -> Result<String> {
-    let (_, rest) = url
-        .split_once("://")
-        .ok_or_else(|| anyhow!("URL '{}' does not contain a scheme", url))?;
-    let authority = rest
-        .split('/')
-        .next()
-        .ok_or_else(|| anyhow!("URL '{}' does not contain an authority", url))?;
-    let without_userinfo = authority.rsplit('@').next().unwrap_or(authority);
-
-    let host = if without_userinfo.starts_with('[') {
-        let end = without_userinfo
-            .find(']')
-            .ok_or_else(|| anyhow!("URL '{}' has an invalid IPv6 host", url))?;
-        &without_userinfo[1..end]
-    } else {
-        without_userinfo
-            .split(':')
-            .next()
-            .ok_or_else(|| anyhow!("URL '{}' has an invalid host", url))?
-    };
-
-    if host.is_empty() {
-        bail!("URL '{}' has an empty host", url);
-    }
-
-    Ok(host.to_ascii_lowercase())
+    let parsed = reqwest::Url::parse(url).context("invalid remote URL")?;
+    let host = parsed.host_str().context("remote URL has no host")?;
+    Ok(host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string())
 }
 
 fn display_config_path(location: &ConfigLocation) -> String {
@@ -689,6 +681,94 @@ password_env = "SEQCHECK_TEST_PASS"
         assert!(summary.starts_with("one two three"));
         assert!(summary.ends_with("..."));
         assert!(summary.len() <= 203);
+        assert_eq!(
+            summarize_http_body(&format!("{}\u{00e9}\u{00e9}", "x".repeat(199))),
+            format!("{}\u{00e9}...", "x".repeat(199))
+        );
+    }
+
+    #[test]
+    fn test_url_host_uses_transport_parsing() {
+        assert_eq!(
+            canonical_profile_host("b\u{00fc}cher.example").as_deref(),
+            Some("xn--bcher-kva.example")
+        );
+        assert_eq!(canonical_profile_host("[::1]").as_deref(), Some("::1"));
+        assert_eq!(
+            canonical_profile_host("trusted.invalid?@other.invalid"),
+            None
+        );
+        for url in [
+            "http://127.0.0.1?@trusted.invalid",
+            "http://127.0.0.1\\@trusted.invalid/spec",
+        ] {
+            assert_eq!(host_from_url(url).unwrap(), "127.0.0.1");
+        }
+        assert_eq!(
+            host_from_url("https://trusted.invalid?x=1").unwrap(),
+            "trusted.invalid"
+        );
+        assert_eq!(host_from_url("http://[::1]:8080/path").unwrap(), "::1");
+        assert_eq!(
+            host_from_url("https://b\u{00fc}cher.example/path").unwrap(),
+            "xn--bcher-kva.example"
+        );
+    }
+
+    #[test]
+    fn test_query_and_backslash_cannot_send_another_hosts_credentials() {
+        let _guard = test_env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        env::set_var("SEQCHECK_HOST_TEST_USER", "dummy");
+        env::set_var("SEQCHECK_HOST_TEST_PASS", "dummy");
+        let mut access = RemoteAccess::anonymous();
+        access.registry.profiles.insert(
+            "trusted".into(),
+            AuthProfile {
+                hosts: vec!["trusted.invalid".into()],
+                kind: AuthKind::Basic,
+                username_env: "SEQCHECK_HOST_TEST_USER".into(),
+                password_env: "SEQCHECK_HOST_TEST_PASS".into(),
+            },
+        );
+        for suffix in ["?@trusted.invalid", "\\@trusted.invalid/spec"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}{suffix}", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX",
+                    )
+                    .unwrap();
+                request
+            });
+            access
+                .with_reader(&url, |mut reader| {
+                    let mut text = String::new();
+                    reader.read_to_string(&mut text)?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!server
+                .join()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization:"));
+        }
+        env::remove_var("SEQCHECK_HOST_TEST_USER");
+        env::remove_var("SEQCHECK_HOST_TEST_PASS");
     }
 
     #[test]

@@ -216,6 +216,24 @@ def read_csv(path: str) -> list[dict[str, str]]:
 
 
 class RunSamplingCalibrationTests(unittest.TestCase):
+    def test_sampling_cannot_pass_by_dropping_undefined_or_missing_endpoints(self) -> None:
+        base = {key: "" for key in MODULE.METRIC_FIELDS}
+        base.update(
+            case_id="case", condition_id="complete", sampling_method="complete",
+            metric_side="observed", data_kind="scalar", metric_name="entropy",
+            value_json="1.0",
+        )
+        sampled = {**base, "condition_id": "sample", "sampling_method": "reservoir"}
+        _, issues = MODULE.build_sampling_errors([base, {**sampled, "value_json": "null"}])
+        self.assertIn("unavailable_scalar_metric", [issue["type"] for issue in issues])
+        _, issues = MODULE.build_sampling_errors([base, {**sampled, "value_json": '"missing"'}])
+        self.assertIn("missing_sample_metric", [issue["type"] for issue in issues])
+        _, issues = MODULE.build_sampling_errors([base, {**sampled, "metric_name": "other"}])
+        self.assertIn("missing_sample_metric", [issue["type"] for issue in issues])
+        errors, issues = MODULE.build_sampling_errors([base, sampled])
+        self.assertEqual(issues, [])
+        self.assertEqual(errors[0]["absolute_error"], 0.0)
+
     def test_runner_executes_and_reconciles_all_conditions(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

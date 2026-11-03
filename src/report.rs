@@ -1,5 +1,5 @@
 use crate::context::InputCheck;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +25,8 @@ pub struct SequenceCount {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReportMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seqcheck_version: Option<String>,
     pub command: String,
     pub spec: String,
     pub modality: String,
@@ -112,6 +114,7 @@ impl Report {
         Self {
             report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
             meta: ReportMeta {
+                seqcheck_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 command: command.to_string(),
                 spec: spec.into(),
                 modality: modality.to_string(),
@@ -122,6 +125,12 @@ impl Report {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.report_schema_version != REPORT_SCHEMA_VERSION {
+            bail!(
+                "unsupported report_schema_version '{}'",
+                self.report_schema_version
+            );
+        }
         for result in &self.results {
             validate_result(result)?;
         }
@@ -310,7 +319,31 @@ impl ResultBuilder {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum FailOn {
+    Warning,
+    Error,
+}
+
+#[derive(Debug)]
+pub struct QcFailure;
+impl std::fmt::Display for QcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("report meets the requested QC failure threshold")
+    }
+}
+impl std::error::Error for QcFailure {}
+
 pub fn write_report(output: &Option<PathBuf>, format: OutputFormat, report: &Report) -> Result<()> {
+    write_report_with_policy(output, format, report, None)
+}
+
+pub fn write_report_with_policy(
+    output: &Option<PathBuf>,
+    format: OutputFormat,
+    report: &Report,
+    policy: Option<FailOn>,
+) -> Result<()> {
     report.validate()?;
     let has_error_assessment = report.results.iter().any(|result| {
         result
@@ -324,25 +357,25 @@ pub fn write_report(output: &Option<PathBuf>, format: OutputFormat, report: &Rep
         OutputFormat::Json => serde_json::to_string_pretty(report)?,
     };
 
-    match output {
-        Some(path) => {
-            let mut file = std::fs::File::create(path)
-                .with_context(|| format!("failed to create {}", path.display()))?;
-            file.write_all(payload.as_bytes())?;
-            if !payload.ends_with('\n') {
-                file.write_all(b"\n")?;
-            }
-        }
-        None => {
-            let mut stdout = std::io::stdout();
-            stdout.write_all(payload.as_bytes())?;
-            if !payload.ends_with('\n') {
-                stdout.write_all(b"\n")?;
-            }
-        }
+    let mut destination = crate::record_output::RecordOutput::new(output.as_deref())?;
+    destination.writer.write_all(payload.as_bytes())?;
+    if !payload.ends_with('\n') {
+        destination.writer.write_all(b"\n")?;
     }
+    destination.finish()?;
 
-    if has_error_assessment {
+    if let Some(policy) = policy {
+        let fail = has_error_assessment
+            || (matches!(policy, FailOn::Warning)
+                && report.results.iter().any(|r| {
+                    r.assessment
+                        .iter()
+                        .any(|a| a.assessment_type == AssessmentType::Warning)
+                }));
+        if fail {
+            return Err(QcFailure.into());
+        }
+    } else if has_error_assessment {
         bail!("seqcheck report contains one or more error assessments");
     }
 
@@ -363,6 +396,9 @@ pub fn input_check_result(input_check: &InputCheck) -> AtomicResult {
 
     let mut builder = ResultBuilder::new("input_check", matched_files, matched_reads, Vec::new());
 
+    if !input_check.sampling.is_empty() {
+        builder.observed_records("sampling", "One full-stream reservoir selection, reused across measurements. Counts are per input; retained records preserve original ordinals.", &input_check.sampling);
+    }
     let expected_ids = builder.expected_records(
         "expected_file_mappings",
         "Expected seqspec file and read mappings for the requested modality.",
@@ -452,6 +488,21 @@ pub fn input_check_result(input_check: &InputCheck) -> AtomicResult {
         );
     }
 
+    if !input_check.indeterminate_regions.is_empty() {
+        let geometry_id = builder.expected_records(
+            "indeterminate_region_coordinates",
+            "Projected coordinate bounds by read. These regions are not measured because variable lengths leave their boundaries undetermined.",
+            input_check.indeterminate_regions.iter().map(|(read_id, regions)| {
+                json!({"read_id": read_id, "regions": regions})
+            }).collect::<Vec<_>>(),
+        );
+        builder.assessment(
+            AssessmentType::Interpretation,
+            "region_geometry_indeterminate",
+            "Regional measurements and full-read coverage are omitted where the declaration does not determine exact coordinates. This is a measurement limitation, not an error in the reads or the spec.",
+            vec![geometry_id], Vec::new(),
+        );
+    }
     builder.build()
 }
 
@@ -515,6 +566,27 @@ fn validate_result(result: &AtomicResult) -> Result<()> {
     let mut ids = BTreeSet::new();
 
     for item in result.expected.iter().chain(result.observed.iter()) {
+        let valid_shape = match item.data.kind {
+            MetricDataKind::Scalar => true,
+            MetricDataKind::Series => item.data.value.as_array().is_some_and(|rows| {
+                rows.iter().all(|row| {
+                    row.get("key").is_some_and(Value::is_string) && row.get("value").is_some()
+                })
+            }),
+            MetricDataKind::Records => item
+                .data
+                .value
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(Value::is_object)),
+        };
+        if !valid_shape {
+            bail!(
+                "invalid {:?} metric data for '{}' in result '{}'",
+                item.data.kind,
+                item.name,
+                result.check
+            );
+        }
         if !ids.insert(item.id.clone()) {
             return Err(anyhow!(
                 "duplicate metric item id '{}' in result '{}'",
@@ -613,10 +685,37 @@ fn append_metrics(out: &mut String, label: &str, metrics: &[MetricItem]) {
             }
             MetricDataKind::Records => {
                 out.push_str(&format!("  - {}:\n", metric.name));
-                append_record_values(out, &metric.data.value);
+                if metric.name == "structure_patterns" {
+                    append_structure_patterns(out, &metric.data.value);
+                } else {
+                    append_record_values(out, &metric.data.value);
+                }
             }
         }
     }
+}
+
+fn append_structure_patterns(out: &mut String, value: &Value) {
+    let Some(rows) = value.as_array() else {
+        return;
+    };
+    out.push_str(&format!(
+        "    Read structure patterns: showing {} of {} (all counts in JSON)\n",
+        rows.len().min(10),
+        rows.len()
+    ));
+    for row in rows.iter().take(10) {
+        out.push_str(&format!(
+            "    {} reads ({:.2}%): {}\n      {}\n",
+            row["count"],
+            row["fraction"].as_f64().unwrap_or(0.0) * 100.0,
+            row["description"].as_str().unwrap_or(""),
+            row["id"].as_str().unwrap_or("")
+        ));
+    }
+    out.push_str(
+        "    No exact hit is not a deletion call; ambiguous candidates are not assigned.\n",
+    );
 }
 
 fn append_series_values(out: &mut String, value: &Value, unit: Option<&str>) {
@@ -713,6 +812,23 @@ fn assessment_type_label(assessment_type: &AssessmentType) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn producer_version_is_recorded_without_guessing_for_legacy_reports() {
+        let report = super::Report::new("check", "spec.yaml", "rna", 100);
+        let mut value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["meta"]["seqcheck_version"], env!("CARGO_PKG_VERSION"));
+        value["meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("seqcheck_version");
+        let legacy: super::Report = serde_json::from_value(value).unwrap();
+        legacy.validate().unwrap();
+        assert!(legacy.meta.seqcheck_version.is_none());
+        assert!(serde_json::to_value(legacy).unwrap()["meta"]
+            .get("seqcheck_version")
+            .is_none());
+    }
+
     use super::*;
     use crate::context::{ExpectedFile, MatchedInput};
 
@@ -799,6 +915,7 @@ mod tests {
             report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
             meta: ReportMeta {
                 command: "length".to_string(),
+                seqcheck_version: None,
                 spec: "spec.yaml".to_string(),
                 modality: "rna".to_string(),
                 requested_reads: 10,
@@ -841,6 +958,7 @@ mod tests {
             report_schema_version: REPORT_SCHEMA_VERSION.to_string(),
             meta: ReportMeta {
                 command: "length".to_string(),
+                seqcheck_version: None,
                 spec: "spec.yaml".to_string(),
                 modality: "rna".to_string(),
                 requested_reads: 10,
@@ -860,6 +978,7 @@ mod tests {
     #[test]
     fn test_input_check_result_builds_atomic_result() {
         let input_check = InputCheck {
+            sampling: Vec::new(),
             expected_files: vec![ExpectedFile {
                 read_id: "rna_R1".to_string(),
                 file_id: "R1.fastq.gz".to_string(),
@@ -874,6 +993,7 @@ mod tests {
                 matched_by: "file_id".to_string(),
             }],
             missing_expected_files: Vec::new(),
+            indeterminate_regions: Default::default(),
         };
 
         let result = input_check_result(&input_check);

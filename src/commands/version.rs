@@ -63,22 +63,10 @@ pub fn run(args: &VersionArgs) -> Result<()> {
         OutputFormat::Json => serde_json::to_string_pretty(&report)?,
     };
 
-    match &args.output {
-        Some(path) => {
-            let mut file = std::fs::File::create(path)?;
-            file.write_all(payload.as_bytes())?;
-            if !payload.ends_with('\n') {
-                file.write_all(b"\n")?;
-            }
-        }
-        None => {
-            let mut stdout = std::io::stdout();
-            stdout.write_all(payload.as_bytes())?;
-            if !payload.ends_with('\n') {
-                stdout.write_all(b"\n")?;
-            }
-        }
+    let mut output = crate::record_output::RecordOutput::new(args.output.as_deref())?;
+    output.writer.write_all(payload.as_bytes())?;
+    if !payload.ends_with('\n') {
+        output.writer.write_all(b"\n")?;
     }
-
-    Ok(())
+    output.finish()
 }

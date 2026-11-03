@@ -2,6 +2,12 @@
 
 `seqcheck` validates sequencing reads against a `seqspec`.
 
+The paper scope is assay-aware QC, controlled error simulations, sampling,
+ontology-based design comparison, and read-structure inference. Read rescue and
+approximate localization remain exploratory, not production correction tools.
+See [the release review](docs/paper/RELEASE_REVIEW.md) for the frozen scope,
+validation records, and remaining publication steps.
+
 This matters because a `seqspec` can be internally valid and still encode the wrong read geometry. A barcode, UMI, primer anchor, or feature can be placed in the wrong read, shifted to the wrong coordinates, or backed by the wrong whitelist. `seqcheck` reads the FASTQs directly and reports those mismatches.
 
 ## What `seqcheck` checks
@@ -21,6 +27,24 @@ Base quality is summarized separately for every projected region. By default,
 within that region, are below Q20. Both
 values are configurable.
 
+Quality summaries include every observed base within a region, including bases
+from truncated reads. Each position uses its own observed-base count. Exact
+sequence matching still requires the whole projected region; its match fraction
+is conditional on coverage, which is reported separately.
+
+`composition` reports A/C/G/T and non-ACGT counts at every position in each
+projected region. It is also included in `check`. Counts are case-insensitive
+and use FASTQ orientation, including negative-strand reads. Truncated reads
+contribute wherever they have a base; each position has its own `base_count`
+denominator. Unobserved positions have zero counts, not a defined fraction.
+Non-ACGT includes N and other ambiguous symbols. These are measurements, not
+tests of uniform base composition. Memory grows with projected sequence length,
+not the number of reads.
+
+```bash
+seqcheck composition -s spec.yaml -m rna -n 10000 --format json reads.fastq.gz
+```
+
 Read overlap has two separate checks. `seqspec check` reports the nominal fact
 that declared reads cover the same region. `seqcheck overlap` then compares the
 bases that both reads actually observe in each shared region segment. The bases
@@ -29,23 +53,84 @@ complemented before comparison.
 
 Each run works on one modality and one or more explicit FASTQ paths.
 
+### Measurement limits
+
+Region measurements require exact read coordinates. A variable-length region can
+make its own end and later boundaries uncertain. `seqcheck` reports these omitted
+regions in `input_check` as `region_geometry_indeterminate`; it does not use maximum
+lengths as observed boundaries. Exact intervals before that uncertainty remain
+measurable. `cut` and `hist` refuse a requested region with uncertain coordinates.
+Zero-width regions have no bases to measure and are omitted.
+
+Offsets and orientation matches describe sequence evidence, not the biological
+cause of an error. Shared barcode lists and repeated sequences can make a match
+ambiguous. Random-region entropy is a sample statistic, not proof of a uniform
+molecular population or a unique UMI location. `entropy_window_counts` gives the
+covered and canonical counts for each tested offset; undefined entropy is `null`,
+not zero. Exact sequence histograms can grow with the number of distinct reads.
+
+Nominal schema and structure validation remains in the seqspec library. seqcheck
+calls that validator before measuring reads; it does not maintain a second spec
+validator.
+
+### Input contract
+
+FASTQ input uses Phred+33 scores and supports wrapped sequence/quality lines and
+CRLF line endings. Malformed record boundaries, missing names, and unequal
+sequence/quality lengths are errors. Tuple matching ignores header comments and
+terminal `/1` or `/2` for compatibility with common FASTQ naming, but still
+requires matching record IDs. A tuple can contain any number of declared read
+objects, not just two. By default, `-n` inspects a prefix and does not validate
+unread records. `--sampling reservoir --seed 17` instead streams the full input
+and retains N synchronized tuples for measurement. `-n 0` streams all records.
+
+Gzip is detected by content for both FASTQs and onlists, including concatenated
+members, regardless of the filename or URL query string. Onlists must contain
+concrete A/C/G/T sequences within the region's declared length range. Tables must
+identify one unambiguous sequence column. Invalid entries, tied candidate columns,
+and quoted delimiters are errors, not silently dropped rows or merged lists.
+For alternate i5 workflow columns, supply the intended column as a separate list.
+
+## Formal read model
+
+`formal/` contains a small Lean 4 model of segmented molecules, strand-aware
+read projections, sequence and region edits, clipping, and additive QC metrics.
+It checks the mathematical consequences used by the simulated-error analysis;
+it does not verify that a seqspec is biologically correct or prove that the Rust
+implementation conforms to the model.
+
+`registry/mechanical_errors.json` defines the mechanical operator set relative
+to the model's declared states and the observable read-spec discrepancies
+reported by seqcheck. See
+`docs/MECHANICAL_ERROR_REGISTRY.md` for the interpretation rules.
+
+```bash
+formal/check.sh
+```
+
 ## Installation
 
-For local development:
+Install the development version:
 
 ```bash
-cargo test
+cargo install --git https://github.com/sbooeshaghi/seqcheck --branch devel --locked
 ```
 
-For a standalone install:
+Or install from a local clone. Cargo fetches the pinned seqspec revision; a sibling
+seqspec checkout is not needed to build or install the tool.
 
 ```bash
-cargo install --path .
+cargo install --path . --locked
 ```
+
+For the full Rust test suite, check out that same seqspec revision beside this
+repository: three compatibility tests use its existing FASTQ fixtures. CI sets
+up this layout before running `cargo test --locked`. Generated analyses and
+manuscript drafts are not part of the tool distribution.
 
 ## Quick start
 
-All read-check commands use the same core interface:
+Aggregate and focused measurement commands use the same core interface:
 
 ```bash
 seqcheck <command> -s SPEC -m MODALITY [-n N] [--format text|json] FASTQ...
@@ -95,9 +180,191 @@ Render that JSON as a self-contained HTML report:
 seqcheck report -i report.json -o report.html
 ```
 
+## Inspect and Extract Reads
+
+`check` now includes per-FASTQ joint sequence agreement: expected length,
+coverage of projected regions, and exact fixed/onlist matching in the same
+record. Matching, mismatching, and unresolved counts partition the inspected
+records. Unresolved geometry is not a match; a known violation establishes a
+mismatch even if other regions cannot be checked. This is not a quality or UMI
+uniqueness test. Add `--require-canonical` to also require A/C/G/T-only reads,
+as in the Parse joint-agreement analysis.
+
+### Read Structure Patterns
+
+`check` also counts which regional observations occur together within each
+FASTQ record. The `read_structure` result reports every observed coarse pattern,
+its count and fraction of inspected reads, and one representative read name and
+original record index. Text and HTML show the ten most frequent patterns; JSON
+retains all counted patterns. The `top_10_fraction` metric reports their combined
+coverage. These are per-read-object counts, not cross-FASTQ tuple-pattern counts.
+
+Each fixed/onlist region records agreement at its declared interval separately
+from localization. Exactly one full exact hit across both orientations gives a
+position offset and orientation. No hits means **no exact match**, not deletion.
+Multiple candidates mean **ambiguous**, not a forced assignment. A barcode may
+match its declared position and still have ambiguous hits elsewhere. Random
+regions are not independently localized. Different ambiguous candidate sets
+can share one coarse pattern; `inspect` exposes the complete candidates.
+
+`joint_placement` resolves candidates using the read structure. It finds
+non-overlapping chains in declared region order, testing both whole-read
+orientations. It first maximizes the number of placed regions, then the number
+of gaps that retain their declared length. Gaps can span missing regions.
+There is no preference for an offset of zero and no approximate sequence matching.
+The output reports both counts (`matched_regions` and `preserved_gaps`).
+
+A region is `resolved` only when the same position and orientation occur in
+every best chain. Ties in position, orientation, or whether a region is placed
+remain `ambiguous`. `not_placed` means exact hits exist but none belongs to a
+best chain; `missing` means no exact hits. For example, two barcode regions
+using the same list can resolve to different positions when both fit around a
+linker. An incidental barcode-list hit inside that linker cannot occupy both
+regions in the same chain. Random regions provide nominal spacing, not hits.
+
+Resolution is conditional on this order-and-spacing model, not proof of the
+original molecule or of an error's cause. Rearranged regions or mixed orientations
+need not fit a single chain; their independent evidence remains available.
+Joint placement does not change declared-position QC or the agreement outcome.
+Existing findings such as `multiple_hits` still describe independent evidence,
+not ambiguity after joint resolution. Select a particular joint arrangement
+using its structure-pattern ID.
+
+`mechanical_patterns` separately counts conservative fixed-anchor observations:
+common offsets, reflected reverse complements, changed order, mixed orientations,
+and changed spacing. A read can contribute to several kinds. `inspect` returns
+the supporting coordinates and non-exhaustive compatible operator IDs;
+`extract --pattern mixed_orientation` selects the original records. These
+observations do not establish a unique edit history or a recoverable read.
+See [read recovery and interpretation](docs/READ_RECOVERY.md) for the limits.
+
+Patterns include observed length, joint agreement, unresolved geometry, and
+declared fixed/onlist intervals, but not sequence identities or quality values.
+Their frequencies describe measured disagreements, not uniquely identified
+experimental errors or chimeras. Empty inputs have no patterns and a null
+`top_10_fraction`. Sampling method and scope remain in `input_check`.
+
+Pattern schema `0.2.0` includes joint placement, so IDs differ from the earlier
+`0.1.0` independent-hit patterns. Regenerate reports before selecting these new
+patterns; old JSON reports remain readable.
+
+Each pattern has a versioned `structure:<sha256>` ID. `inspect` returns the same
+definition as `structure_pattern` and its ID as `structure_pattern_id`. Set
+`PATTERN_ID` to an ID from the report to inspect or extract its members:
+
+```bash
+seqcheck inspect -s spec.yaml -m rna -n 0 \
+  --structure-pattern "$PATTERN_ID" reads.fastq
+seqcheck extract -s spec.yaml -m rna -n 0 \
+  --structure-pattern "$PATTERN_ID" -o selected.fastq reads.fastq
+```
+
+Use the same spec and `--require-canonical` policy as the original check. IDs
+describe the versioned read-pattern definition, not a fingerprint of the full
+spec or a globally unique error class. Repeated `--structure-pattern` values
+select alternatives. With multiple FASTQs, a matching read selects its entire
+supplied tuple by default; use `--output-dir` for extraction or `--independent`
+to opt out of tuple retention. `--summary` records the chosen IDs and counts.
+
+Counting defaults to at most 10,000 distinct patterns **per input**. Increase
+`check --max-structure-patterns N` if needed. Exceeding the limit fails without
+publishing a partial report; rare patterns are never silently dropped. The
+counter is memory-resident, not disk-backed. No new alignment pass is added:
+pattern counts reuse the fixed/onlist evidence already computed by `check`.
+
+`inspect` streams JSONL with per-read findings and exact sequence-hit positions.
+Positions are zero-based in the original FASTQ orientation; region intervals
+are half-open. Subtract the declared region start to obtain a hit's offset.
+Each JSONL object contains the supplied read tuple, including input identities,
+record ordinals, and a flag indicating whether the declared tuple is complete.
+Names alone are not unique record identifiers.
+
+```bash
+seqcheck inspect -s spec.yaml -m rna -n 0 reads.fastq > observations.jsonl
+seqcheck inspect -s spec.yaml -m rna -r linker-2 --finding displaced reads.fastq
+seqcheck extract -s spec.yaml -m rna -n 0 --require-canonical \
+  --agreement match -o matching.fastq reads.fastq
+```
+
+For multiple read objects, a finding in **any** supplied read selects the whole
+supplied tuple. `--agreement match` instead requires **all** supplied reads to
+match. Known violations make the supplied tuple a mismatch; otherwise unresolved
+reads make it unresolved. Supplying a subset does not establish agreement for
+missing read objects. Use `--independent` explicitly to select each input on its
+own. Tuple streams must have matching normalized record names and equal record
+counts within the inspected prefix. No sorting or inferred pairing is performed.
+
+```bash
+seqcheck extract -s spec.yaml -m rna -n 0 --finding offlist \
+  --output-dir selected read1.fastq index.fastq read2.fastq
+```
+
+Multiple inputs require `--output-dir`; each input keeps its original filename
+inside a numbered subdirectory, for example `selected/01/read1.fastq.gz`.
+These files can be passed directly to `check` with the original spec. Outputs
+ending in `.gz` are gzip-compressed; other outputs and stdout are plain FASTQ.
+Extraction retains headers, sequence case, and quality scores,
+normalizing wrapping and separators to four-line FASTQ. File outputs are staged
+until scanning succeeds and never replace existing files. Stdout is streaming;
+consumers must check the exit status because a later input error can follow
+earlier output. QC findings do not themselves make execution fail.
+
+Finding codes are `length_mismatch`, `uncovered`, `fixed_mismatch`, `offlist`,
+`displaced`, `reverse_complement_hit`, `multiple_hits`, `non_acgt`, `low_quality`,
+and `geometry_unresolved`. Repeated `--finding` values select alternatives;
+`--region-id` restricts them to the same region. `low_quality` uses the fraction
+of observed bases in that individual region instance, not the aggregate
+worst-position statistic. Both use the documented Phred threshold. Opposite-
+orientation or multiple hits are evidence, not unique reversal or duplication
+calls; palindromic and repeated sequences can satisfy these findings while still
+matching at the declared position.
+
+### Sampling and Output Contracts
+
+`--sampling reservoir -n N --seed 17` selects whole supplied tuples once, then
+reuses them for QC, inspection, extraction, and overlap. Memory is bounded by N
+retained tuples; the full stream is parsed, including discarded records. Original
+record ordinals are retained and outputs remain in source order. Files belonging
+to the same read object cannot be zipped as different tuple members; process them
+independently. Filters run after sampling and never top up the sample.
+
+`inspect` and `extract` accept `--summary selection.json` to record input counts,
+selection options, and sampling provenance even when no reads are selected.
+Multi-file extraction requires a new or empty output directory and publishes
+`complete.json` last. Use its explicit output list, not a glob of unrelated files.
+A failed publish may leave individual files but never a completion marker. All
+file outputs, including metric JSON and HTML, refuse to overwrite existing paths.
+
+`--pattern` selects exact fixed-anchor patterns: `common_offset`,
+`reflected_reverse_complement`, or `anchor_order_change`. At least two fixed
+anchors must each have a unique position and orientation. Repeated, absent, or
+palindromic anchors leave these patterns unresolved. These are observed patterns,
+not proof of a unique generating error or biological cause.
+
+Metric commands accept `--fail-on warning|error`. The report is written first;
+status 3 means the chosen QC threshold was reached. Status 1 denotes execution
+failure, or an error assessment under the legacy default policy; status 2 denotes
+invalid CLI arguments. Warning assessments do not fail by default. Streaming
+consumers must always check the process exit status.
+
+```bash
+seqcheck check -s spec.yaml -m rna --sampling reservoir -n 10000 \
+  --seed 17 --format json reads.fastq.gz | seqcheck report -i - -o qc.html
+seqcheck infer -m rna --catalog sequences.json -o candidate.yaml reads.fastq.gz
+```
+
+`infer` is native Rust and exports a provisional seqspec, supporting evidence,
+and oriented barcode lists. It leaves biological roles and unsequenced structure
+unknown. See [Read-Structure Inference](docs/INFERENCE.md) for the catalog format,
+model, output meaning, and validation boundary.
+
 ## IGVF Audit Runner
 
 The repo includes a standalone audit helper for IGVF seqspec-backed FASTQ datasets:
+
+The study scripts are experimental. The older calibration, ontology evaluation,
+and IGVF cache/review workflows still have known evidence and provenance problems;
+see `docs/SEQCHECK_CLEANUP_AUDIT_2026_09_04.md` before using their outputs in the paper.
 
 ```bash
 python scripts/igvf_audit.py --output-root tmp/igvf_audit --limit 10 --public-only
@@ -169,21 +436,10 @@ sampling settings, sampler identity, record counts, and output checksums.
 
 ## Commands
 
-`seqcheck` has these subcommands:
-
-- `check`: run the core checks in one report
-- `length`: compare observed read lengths to the read length range in the spec
-- `coverage`: report how often each expected region is fully covered by the read
-- `quality`: summarize Phred+33 scores and apply a quality threshold to each projected region
-- `overlap`: compare paired bases observed by multiple reads within each shared region
-- `fixed`: check exact matches for fixed-sequence regions
-- `onlist`: check exact onlist membership for onlist regions
-- `primer`: scan reads for exact primer or reverse-complement hits
-- `random`: compute whole-sequence entropy for `sequence_type=random` regions
-- `cut`: extract an exact region slice from each covered read
-- `hist`: count exact region slices across reads
-- `report`: render a self-contained HTML QC report from `seqcheck` JSON
-- `version`: print the `seqcheck` version and the seqspec file version
+Use `seqcheck --help` for the command inventory and `seqcheck COMMAND --help`
+for its arguments. `check` summarizes measurements, `inspect` exposes read-level
+evidence, `extract` selects original reads, and `infer` proposes a read structure.
+Focused commands measure one property; `cut` and `hist` examine region sequences.
 
 `seqcheck check` runs:
 
@@ -191,6 +447,7 @@ sampling settings, sampler identity, record counts, and output checksums.
 - `length`
 - `coverage`
 - `quality`
+- `composition`
 - `overlap`
 - `primer`
 - `fixed`
@@ -211,15 +468,22 @@ Arguments:
 
 - `-i, --input`: path to a `seqcheck` JSON report
 - `-o, --output`: path to the output HTML report
-- `--spec`: optional seqspec YAML path to use for the library diagram. By default `seqcheck report` uses `meta.spec` from the JSON report
+- `--spec`: explicit seqspec YAML path for the library diagram; an unreadable override is an error. Otherwise the renderer uses an absolute local `meta.spec` path when available. Old reports with relative paths require this override; the renderer does not guess a directory.
 
 The HTML report is built from the same atomic result objects used in the JSON output. It includes:
 
 - a header with report metadata
-- a run section with the `seqcheck check` and `seqcheck report` commands
+- a run section with clearly labeled partial/example commands, not a complete record of the original flags
 - the seqspec library structure diagram when the spec is available
 - severity counts
 - a flat result list sorted by severity, with expandable expected and observed detail
+
+New CLI reports record an absolute local spec path. This is not a content hash;
+retain the original spec with the report. Library diagrams use maximum declared
+lengths for their nominal layout. The header reports the requested sampling limit,
+not an observed count. A result without assessments is shown as `unassessed`, not
+as a pass. Unsupported report schema versions and malformed metric shapes are
+rejected before rendering.
 
 ## Objects and Check Scope
 
@@ -229,7 +493,7 @@ The HTML report is built from the same atomic result objects used in the JSON ou
 | --- | --- | --- |
 | input set | The supplied FASTQs resolved against the seqspec for one modality | `input_check` |
 | resolved read | One matched seqspec file/read pair and its read geometry | `length`, file-level `coverage`, `primer` |
-| projected region | One seqspec region projected onto one resolved read | region-level `coverage`, `quality`, `cut`, `hist` |
+| projected region | One seqspec region projected onto one resolved read | region-level `coverage`, `quality`, `composition`, `cut`, `hist` |
 | shared region segment | The part of one seqspec leaf region covered by two declared reads and observed in paired FASTQs | `overlap` |
 | fixed region | A projected region with `sequence_type=fixed` | `fixed` |
 | onlist region | A projected region with `sequence_type=onlist` | `onlist` |
@@ -245,13 +509,33 @@ The table below summarizes the read-based checks.
 | `length` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Compare each observed read length to the matched read's `min_len` and `max_len` in the seqspec. | Sampled count, expected min/max length, observed min/max length, out-of-range count, out-of-range fraction |
 | `coverage` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Project expected regions onto each read and ask whether the observed read is long enough to cover each region. | Expected region coordinates, per-region covered count/fraction, full-read coverage count/fraction |
 | `quality` | `spec`, `modality`, one or more FASTQs, optional `n_reads`, optional quality policy | Decode Phred+33 scores within each projected region and compare the region-wide and per-position low-quality fractions with the policy. | Covered count/fraction, base count, mean/minimum/maximum Phred, low-quality count/fraction, and mean Phred and low-quality fraction by region position |
+| `composition` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Count bases at each projected region position, including partial reads, without assuming uniform composition. | One-based region/read positions; observed-base denominator and A/C/G/T/non-ACGT counts at every position, including unobserved positions |
 | `overlap` | `spec`, `modality`, paired FASTQs, optional `n_reads`, optional overlap policy | Partition each declared read overlap at seqspec leaf-region boundaries, orient both observations to the library, and compare canonical base pairs within each shared segment. | Declared region and read coordinates, paired and fully observed record counts, matching, mismatching, and unresolved base counts, comparable, agreement, and mismatch fractions, fully matching record fraction, and mismatch fraction by region position |
-| `fixed` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Extract each `sequence_type=fixed` slice and compare it exactly to the sequence stored in seqspec. Regions on a negative-strand read are reverse-complemented into read orientation; a partial negative-strand projection uses the region suffix before reverse complementation. The command also scans the full read for shifted exact hits. | Sampled count, covered count/fraction, short-read count, exact-match count/fraction, orientation counts, offset histogram, absent count, multi-hit count, top non-matching sequences |
-| `onlist` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Extract each `sequence_type=onlist` slice and test exact membership in the loaded whitelist. A partial positive-strand projection uses the onlist prefix. A partial negative-strand projection uses the suffix and reverse-complements it into read orientation. | Sampled count, covered count/fraction, short-read count, exact-onlist count/fraction, offlist count, top offlist sequences, onlist source, source and projected onlist sizes |
+| `fixed` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Extract each `sequence_type=fixed` slice and compare it exactly to the sequence stored in seqspec. Regions on a negative-strand read are reverse-complemented into read orientation; a partial negative-strand projection uses the region suffix before reverse complementation. The command also scans the full read for shifted exact hits. | Sampled count, covered count/fraction, short-read count, exact-match count/fraction, orientation counts, all-hit and closest-hit-per-read offset histograms, aligned/displaced/absent counts and fractions, multi-hit count, top non-matching sequences |
+| `onlist` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Extract each `sequence_type=onlist` slice and test exact membership in the loaded whitelist. A partial positive-strand projection uses the onlist prefix. A partial negative-strand projection uses the suffix and reverse-complements it into read orientation. The command also scans the full read for shifted onlist windows. | Sampled count, covered count/fraction, short-read count, exact-onlist count/fraction, offlist count, all-hit and closest-hit-per-read offset histograms, aligned/displaced/absent counts and fractions, multi-hit count/fraction, top offlist sequences, onlist source, source and projected onlist sizes |
 | `primer` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | For a concrete fixed `primer_id` anchor, scan the full read for exact primer-sequence and reverse-complement hits. Zero-length or non-concrete anchors are not read checks and are omitted. | Primer sequence/length, start-hit and internal-hit counts/fractions for forward and reverse-complement matches, absent count/fraction, top hit positions |
-| `random` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Extract each `sequence_type=random` slice, group exact observed sequences, and compute Shannon entropy over canonical A/C/G/T sequences. Sequences containing ambiguous bases are reported separately and excluded from entropy. | Sampled count, covered count/fraction, short-read count, unique and ambiguous sequence counts/fractions, entropy in bits, theoretical and finite-sample maxima, finite-sample entropy fraction, top observed sequences |
+| `random` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Extract each `sequence_type=random` slice, group exact observed sequences, and compute Shannon entropy over canonical A/C/G/T sequences. Sequences containing ambiguous bases are reported separately and excluded from entropy. | Sampled count, covered count/fraction, short-read count, unique and ambiguous sequence counts/fractions, entropy in bits, theoretical and finite-sample upper bounds, expected plug-in entropy under uniform sampling, entropy ratios, candidate-window entropy by offset, top observed sequences |
 | `cut` | `spec`, `modality`, one or more FASTQs, required `region_id`, optional `n_reads` | Extract the exact sequence slice for one named region from each covered read. | Sampled count, covered count, short-read count, extracted sequence per covered read |
 | `hist` | `spec`, `modality`, one or more FASTQs, required `region_id`, optional `n_reads` | Extract the exact sequence slice for one named region and count exact sequence occurrences across reads. | Sampled count, covered count, short-read count, exact histogram of observed region sequences |
+
+`fixed` and `onlist` also search the reverse complement of the expected
+read-oriented sequence or barcode list. These observations are included in
+`check`; no additional command is needed. `orientation_match_counts` assigns
+each sampled read to `expected_only`, `reverse_complement_only`, `both`, or
+`neither`, based on exact hits anywhere in that read. `both` is ambiguous
+orientation evidence, not a unique assignment. Palindromic sequences and lists
+containing reverse-complement pairs can produce this result.
+
+`reverse_complement_offset_histogram` counts all opposite-orientation hits;
+`reverse_complement_read_offset_histogram` counts the closest hit per read.
+Offsets always use the original FASTQ coordinates minus the declared region
+start, including for reverse-complement hits. Equal-distance ties use the earlier
+hit. `reverse_complement_multi_hit_count` reports reads with multiple such hits.
+Shared barcode lists can match more than one region, so a closest hit is not
+proof of a unique region location. Existing match fractions and QC assessments
+still test the declared coordinates and orientation. The fixed check's older
+`orientation_counts` metric remains a comparison of four library-sequence
+transforms at those declared coordinates, not a whole-read orientation call.
 
 The random-region entropy fraction is descriptive. It compares the observed
 canonical sequence distribution with the maximum entropy possible for the
@@ -313,7 +597,7 @@ Not every check uses all four outcomes. The table below gives the usual meaning 
 
 ## Report Format
 
-Every read-check command emits the same top-level JSON object:
+`check` and focused measurement commands emit this object with `--format json`:
 
 - `report_schema_version`
 - `meta`
@@ -321,6 +605,7 @@ Every read-check command emits the same top-level JSON object:
 
 `meta` contains:
 
+- `seqcheck_version`: the producing tool version (absent in older reports)
 - `command`
 - `spec`
 - `modality`
@@ -360,6 +645,13 @@ Every read-check command emits the same top-level JSON object:
 - `observed_ids`
 
 This makes the JSON the source of truth. Stdout is rendered from the same result objects, so the human-readable report and the machine-readable report describe the same checks.
+
+`inspect` instead emits one JSONL object per selected supplied tuple. `extract`
+emits FASTQ, with optional JSON summaries and a completion marker for directory
+outputs. `infer` emits seqspec YAML and a separate evidence JSON. These JSON
+envelopes contain `schema_version` and `seqcheck_version`: schema versions identify
+the output contract, while tool versions identify the producer. Older reports
+without a producer version remain readable; their version is not guessed.
 
 Each successful report emits an `input_check` result first. It records:
 
@@ -602,6 +894,56 @@ The presentation in [docs/Example of seqspec Failing in the CRISPR-pipeline.pptx
 Checks that need only the declared design belong to `seqspec check`. For example, `seqspec check` reports overlapping read projections and primer anchors that are neither concrete fixed sequences nor valid zero-length anchors. `seqcheck overlap` uses that declared geometry only to locate observed bases; its agreement assessment requires paired FASTQ records.
 
 The `primer` command checks one read-dependent case. Sequencing usually starts at the primer, so the primer sequence itself should usually not appear inside the read. Frequent primer hits can indicate shifted geometry, readthrough, or primer sequence carried into the read.
+
+## Forward error inventory
+
+The mechanical error registry separates changes to reads from the discrepancies
+that seqcheck measures. The internal forward enumerator applies that registry to
+one seqspec and reports the finite read, region, boundary, and read-pair targets
+that can be tested:
+
+```bash
+python3 scripts/enumerate_forward_errors.py \
+  --spec tests/fixtures/synthetic/spec_0_5.yaml \
+  --seqspec-bin ../seqspec/target/debug/seqspec \
+  --output /tmp/forward-errors.json \
+  --table /tmp/forward-errors.csv
+```
+
+The inventory is an experiment-design artifact, not a required seqcheck command.
+It distinguishes applicability, possible seqcheck evidence, detectability, and
+simulation implementation status. It does not infer an experimental cause.
+
+The Parse validation runner materializes the 15 errors illustrated in Figure 2
+and measures their primary seqcheck responses while holding the seqspec fixed:
+
+```bash
+python3 scripts/run_parse_forward_validation.py \
+  --spec /path/to/corrected-parse-spec.json \
+  --fastq /path/to/parse-read2.fastq.gz \
+  --seqcheck-bin target/release/seqcheck \
+  --output-root /tmp/parse-forward-validation
+```
+
+The output table separates a detectable disagreement from a unique diagnosis.
+For example, a start shift and alternate-primer selection can produce the same
+observed coordinates. A valid region-boundary chimera can preserve every
+single-region metric and therefore requires a declared read relation to detect.
+
+The companion extractor writes one control read and one known altered read for
+each Figure 2 operator. Its JSON and Markdown outputs show the declared region
+slices, changed coordinates, and fixed/onlist agreement for direct inspection:
+
+```bash
+python3 scripts/extract_forward_error_examples.py \
+  --spec /path/to/corrected-parse-spec.json \
+  --fastq /path/to/parse-read2.fastq.gz \
+  --output-root /tmp/parse-forward-read-inspection
+```
+
+The individual error labels in this artifact are simulator ground truth.
+seqcheck measures region-level disagreement across reads; it does not assign a
+mechanical cause to each read.
 
 ## Development Note
 

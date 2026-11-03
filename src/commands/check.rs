@@ -1,3 +1,4 @@
+use crate::commands::composition::CompositionCollector;
 use crate::commands::coverage::CoverageCollector;
 use crate::commands::fixed::FixedCollector;
 use crate::commands::length::LengthCollector;
@@ -6,14 +7,16 @@ use crate::commands::overlap::{self, OverlapPolicy, OverlapPolicyArgs};
 use crate::commands::primer::PrimerCollector;
 use crate::commands::quality::{QualityCollector, QualityPolicy, QualityPolicyArgs};
 use crate::commands::random::RandomCollector;
-use crate::context::load_resolved_inputs;
-use crate::report::{input_check_result, write_report, AtomicResult, Report};
+use crate::report::{input_check_result, AtomicResult, Report};
 use crate::scan::{run_collector, FastqCollector, FastqRecord};
 use crate::CommonMetricArgs;
 use anyhow::Result;
 
 #[derive(Debug, clap::Args)]
 pub struct CheckArgs {
+    #[arg(long, default_value_t = 10000, value_parser = clap::value_parser!(u32).range(1..),
+        help = "Maximum distinct read-structure patterns per input; exceeding this fails rather than dropping counts")]
+    pub max_structure_patterns: u32,
     #[command(flatten)]
     pub common: CommonMetricArgs,
 
@@ -22,12 +25,23 @@ pub struct CheckArgs {
 
     #[command(flatten)]
     pub overlap: OverlapPolicyArgs,
+
+    #[arg(
+        long,
+        help = "Require A/C/G/T-only reads for joint sequence agreement (quality and UMI uniqueness are not required)"
+    )]
+    pub require_canonical: bool,
 }
 
 struct CheckCollectorBundle {
+    input: crate::context::ResolvedInput,
+    require_canonical: bool,
+    agreement_counts: [usize; 3],
+    structure_counts: crate::structure::StructureCounts,
     length: LengthCollector,
     coverage: CoverageCollector,
     quality: QualityCollector,
+    composition: CompositionCollector,
     primer: Option<PrimerCollector>,
     fixed: FixedCollector,
     onlist: OnlistCollector,
@@ -43,37 +57,37 @@ pub fn run(args: &CheckArgs) -> Result<()> {
         args.overlap.maximum_overlap_mismatch_fraction,
         args.overlap.minimum_overlap_comparable_fraction,
     )?;
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
 
     let mut report = Report::new(
         "check",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
 
     for input in &loaded.inputs {
         report.results.extend(run_collector(
             input,
-            args.common.n_reads,
-            CheckCollectorBundle::new(input, &loaded.remote_access, quality_policy)?,
+            args.common.input.n_reads,
+            CheckCollectorBundle::new(
+                input,
+                &loaded.remote_access,
+                quality_policy,
+                args.require_canonical,
+                args.max_structure_patterns as usize,
+            )?,
         )?);
     }
     report.results.extend(overlap::collect_results(
         &loaded,
-        &args.common.modality,
-        args.common.n_reads,
+        &args.common.input.modality,
+        args.common.input.n_reads,
         overlap_policy,
     )?);
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }
 
 impl CheckCollectorBundle {
@@ -81,11 +95,18 @@ impl CheckCollectorBundle {
         input: &crate::context::ResolvedInput,
         remote_access: &crate::auth::RemoteAccess,
         quality_policy: QualityPolicy,
+        require_canonical: bool,
+        max_structure_patterns: usize,
     ) -> Result<Self> {
         Ok(Self {
+            input: input.clone(),
+            require_canonical,
+            agreement_counts: [0; 3],
+            structure_counts: crate::structure::StructureCounts::new(max_structure_patterns),
             length: LengthCollector::new(input),
             coverage: CoverageCollector::new(input),
             quality: QualityCollector::new(input, quality_policy),
+            composition: CompositionCollector::new(input),
             primer: PrimerCollector::new(input),
             fixed: FixedCollector::new(input)?,
             onlist: OnlistCollector::new(input, remote_access)?,
@@ -101,20 +122,81 @@ impl FastqCollector for CheckCollectorBundle {
         self.length.observe(record)?;
         self.coverage.observe(record)?;
         self.quality.observe(record)?;
+        self.composition.observe(record)?;
         if let Some(primer) = self.primer.as_mut() {
             primer.observe(record)?;
         }
-        self.fixed.observe(record)?;
-        self.onlist.observe(record)?;
+        let mut regions = Vec::new();
+        let mut retain = |region: &seqspec::region::RegionCoordinate,
+                          evidence: &crate::measure::SequenceEvidence| {
+            regions.push(crate::placement::RegionCandidates::new(
+                &region.region.region_id,
+                &region.region.sequence_type,
+                region.start,
+                region.stop,
+                evidence,
+            ));
+        };
+        let fixed_matches = self.fixed.observe_with_evidence(record, &mut retain)?;
+        let onlist_matches = self.onlist.observe_with_evidence(record, &mut retain)?;
+        let agreement = crate::measure::joint_agreement(
+            &self.input,
+            record.sequence,
+            fixed_matches && onlist_matches,
+            self.require_canonical,
+        );
+        let index = match agreement {
+            crate::measure::Agreement::Match => 0,
+            crate::measure::Agreement::Mismatch => 1,
+            crate::measure::Agreement::Unresolved => 2,
+        };
+        self.agreement_counts[index] += 1;
+        self.structure_counts.observe(
+            crate::structure::ReadStructure::new(
+                &self.input,
+                record.len(),
+                agreement,
+                self.require_canonical,
+                regions,
+            ),
+            record,
+        )?;
         self.random.observe(record)?;
         Ok(())
     }
 
     fn finish(self, sampled_count: usize) -> Vec<AtomicResult> {
         let mut results = Vec::new();
+        let mut agreement = crate::report::ResultBuilder::new(
+            "agreement",
+            vec![self.input.file_id()],
+            vec![self.input.read.read_id.clone()],
+            Vec::new(),
+        );
+        agreement.expected_scalar("require_canonical", "Whether joint agreement requires A/C/G/T-only reads. No quality threshold or UMI uniqueness requirement is applied.", self.require_canonical, None);
+        agreement.observed_scalar(
+            "sampled_count",
+            "Number of records inspected from this FASTQ; sampling details are reported in input_check.",
+            sampled_count,
+            Some("count"),
+        );
+        for (name, count) in ["matching_count", "mismatching_count", "unresolved_count"]
+            .into_iter()
+            .zip(self.agreement_counts)
+        {
+            agreement.observed_scalar(name, "Joint length, coverage, and exact fixed/onlist agreement. Unresolved geometry cannot establish a match; a known violation establishes a mismatch.", count, Some("count"));
+        }
+        agreement.observed_scalar("matching_fraction", "Joint matching records divided by all inspected records, including unresolved records.", crate::report::fraction_or_none(self.agreement_counts[0], sampled_count), Some("fraction"));
+        results.push(agreement.build());
+        results.push(self.structure_counts.finish(
+            &self.input,
+            sampled_count,
+            self.require_canonical,
+        ));
         results.push(self.length.finish(sampled_count));
         results.extend(self.coverage.finish(sampled_count));
         results.extend(self.quality.finish(sampled_count));
+        results.extend(self.composition.finish(sampled_count));
         if let Some(primer) = self.primer {
             results.push(primer.finish(sampled_count));
         }

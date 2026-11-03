@@ -860,6 +860,7 @@ def build_sampling_errors(
     metric_rows: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     numeric_rows = []
+    issues = []
     for row in metric_rows:
         if row["metric_side"] != "observed" or row["data_kind"] != "scalar":
             continue
@@ -868,11 +869,19 @@ def build_sampling_errors(
         except json.JSONDecodeError:
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if value is None:
+                issues.append(
+                    {
+                        "type": "unavailable_scalar_metric",
+                        "case_id": row["case_id"],
+                        "condition_id": row["condition_id"],
+                        "metric_key": list(scalar_metric_key(row)[1:]),
+                    }
+                )
             continue
         numeric_rows.append((row, value))
 
     baselines: dict[tuple[str, ...], tuple[dict[str, Any], int | float]] = {}
-    issues = []
     for row, value in numeric_rows:
         if row["sampling_method"] != "complete":
             continue
@@ -888,6 +897,27 @@ def build_sampling_errors(
         else:
             baselines[key] = (row, value)
 
+    # Reconcile endpoint identities before computing errors. A missing region
+    # must not improve the apparent accuracy by disappearing from the sample.
+    sample_keys = {
+        (row["case_id"], row["condition_id"]): set()
+        for row in metric_rows
+        if row["sampling_method"] != "complete"
+    }
+    for row, _ in numeric_rows:
+        if row["sampling_method"] != "complete":
+            sample_keys[(row["case_id"], row["condition_id"])].add(scalar_metric_key(row))
+    for (case_id, condition_id), keys in sample_keys.items():
+        for key in baselines:
+            if key[0] == case_id and key not in keys:
+                issues.append(
+                    {
+                        "type": "missing_sample_metric",
+                        "case_id": case_id,
+                        "condition_id": condition_id,
+                        "metric_key": list(key[1:]),
+                    }
+                )
     errors = []
     for row, sample_value in numeric_rows:
         if row["sampling_method"] == "complete":

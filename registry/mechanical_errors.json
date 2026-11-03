@@ -1,0 +1,1183 @@
+{
+  "registry_version": "0.2.0",
+  "namespace": "ERR",
+  "scope": "Mechanical transformations and observable disagreements between sequencing reads and a declared seqspec.",
+  "causal_claims": false,
+  "operators": [
+    {
+      "id": "ERR:operator:assignment_binding_insertion",
+      "name": "assignment binding insertion",
+      "layer": "assignment",
+      "object": "file_read_binding",
+      "kind": "primitive",
+      "definition": "Add a binding from one supplied input to one declared file and read.",
+      "parameters": [
+        "input",
+        "file_id",
+        "read_id"
+      ],
+      "invariants": [],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:assignment_binding_deletion",
+      "name": "assignment binding deletion",
+      "layer": "assignment",
+      "object": "file_read_binding",
+      "kind": "primitive",
+      "definition": "Remove a binding between a supplied input and a declared file and read.",
+      "parameters": [
+        "input",
+        "file_id",
+        "read_id"
+      ],
+      "invariants": [
+        "FASTQ bytes are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:assignment_binding_substitution",
+      "name": "assignment binding substitution",
+      "layer": "assignment",
+      "object": "file_read_binding",
+      "kind": "primitive",
+      "definition": "Replace the declared file or read target of one supplied input binding.",
+      "parameters": [
+        "input",
+        "replacement_file_id",
+        "replacement_read_id"
+      ],
+      "invariants": [
+        "FASTQ bytes are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:declaration_node_insertion",
+      "name": "declaration node insertion",
+      "layer": "declaration",
+      "object": "seqspec_tree",
+      "kind": "primitive",
+      "definition": "Insert one region, read, file, modality, or resource node into the declared seqspec tree.",
+      "parameters": [
+        "parent",
+        "position",
+        "node"
+      ],
+      "invariants": [
+        "observed FASTQ records are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:declaration_node_deletion",
+      "name": "declaration node deletion",
+      "layer": "declaration",
+      "object": "seqspec_tree",
+      "kind": "primitive",
+      "definition": "Delete one region, read, file, modality, or resource node from the declared seqspec tree.",
+      "parameters": [
+        "node"
+      ],
+      "invariants": [
+        "observed FASTQ records are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:declaration_value_substitution",
+      "name": "declaration value substitution",
+      "layer": "declaration",
+      "object": "seqspec_tree",
+      "kind": "primitive",
+      "definition": "Replace one declared scalar or list value while retaining its location in the seqspec tree.",
+      "parameters": [
+        "field",
+        "replacement"
+      ],
+      "invariants": [
+        "observed FASTQ records are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:declaration_child_permutation",
+      "name": "declaration child permutation",
+      "layer": "declaration",
+      "object": "seqspec_tree",
+      "kind": "primitive",
+      "definition": "Reorder the children of one ordered node in the declared seqspec tree.",
+      "parameters": [
+        "parent",
+        "permutation"
+      ],
+      "invariants": [
+        "declared nodes and observed FASTQ records are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:sequence_substitution",
+      "name": "sequence substitution",
+      "layer": "nucleotide",
+      "object": "nucleotide_string",
+      "kind": "primitive",
+      "definition": "Replace one nucleotide in a realized molecule or called read.",
+      "parameters": [
+        "domain",
+        "target",
+        "position",
+        "replacement_base"
+      ],
+      "invariants": [
+        "sequence length is unchanged"
+      ],
+      "basis": [],
+      "domains": [
+        "molecule",
+        "read_call"
+      ]
+    },
+    {
+      "id": "ERR:operator:sequence_insertion",
+      "name": "sequence insertion",
+      "layer": "nucleotide",
+      "object": "nucleotide_string",
+      "kind": "primitive",
+      "definition": "Insert a finite nucleotide string at one boundary of a realized molecule.",
+      "parameters": [
+        "molecule",
+        "boundary",
+        "inserted_sequence"
+      ],
+      "invariants": [
+        "the order of existing molecule nucleotides is unchanged"
+      ],
+      "basis": [],
+      "domains": [
+        "molecule"
+      ]
+    },
+    {
+      "id": "ERR:operator:sequence_deletion",
+      "name": "sequence deletion",
+      "layer": "nucleotide",
+      "object": "nucleotide_string",
+      "kind": "primitive",
+      "definition": "Delete a contiguous nucleotide interval from a realized molecule.",
+      "parameters": [
+        "molecule",
+        "start",
+        "length"
+      ],
+      "invariants": [
+        "the order of retained molecule nucleotides is unchanged"
+      ],
+      "basis": [],
+      "domains": [
+        "molecule"
+      ]
+    },
+    {
+      "id": "ERR:operator:region_insertion",
+      "name": "region insertion",
+      "layer": "region",
+      "object": "oriented_region_word",
+      "kind": "primitive",
+      "definition": "Insert one realized oriented region at one boundary in the molecule region word.",
+      "parameters": [
+        "molecule",
+        "boundary",
+        "region"
+      ],
+      "invariants": [
+        "the order of existing regions is unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:region_deletion",
+      "name": "region deletion",
+      "layer": "region",
+      "object": "oriented_region_word",
+      "kind": "primitive",
+      "definition": "Delete one realized region from the ordered molecule region word.",
+      "parameters": [
+        "molecule",
+        "region_index"
+      ],
+      "invariants": [
+        "the order of retained regions is unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:region_permutation",
+      "name": "region permutation",
+      "layer": "region",
+      "object": "oriented_region_word",
+      "kind": "primitive",
+      "definition": "Reorder realized regions without changing their internal sequences or orientations.",
+      "parameters": [
+        "molecule",
+        "permutation"
+      ],
+      "invariants": [
+        "region multiset and total molecule length are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:region_orientation_flip",
+      "name": "region orientation flip",
+      "layer": "region",
+      "object": "oriented_region_word",
+      "kind": "primitive",
+      "definition": "Toggle one region orientation so its molecule-oriented sequence becomes its reverse complement.",
+      "parameters": [
+        "molecule",
+        "region_index"
+      ],
+      "invariants": [
+        "region order, identity, and length are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:projection_strand_selection",
+      "name": "projection strand selection",
+      "layer": "projection",
+      "object": "read_geometry",
+      "kind": "primitive",
+      "definition": "Toggle the emitted strand while retaining the same molecule window.",
+      "parameters": [
+        "read",
+        "strand"
+      ],
+      "invariants": [
+        "molecule start and projection length are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:projection_start_shift",
+      "name": "projection start shift",
+      "layer": "projection",
+      "object": "read_geometry",
+      "kind": "primitive",
+      "definition": "Move the left coordinate of the projected molecule window by a signed number of bases.",
+      "parameters": [
+        "read",
+        "delta"
+      ],
+      "invariants": [
+        "realized molecule, strand, and projection length are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:projection_length_change",
+      "name": "projection length change",
+      "layer": "projection",
+      "object": "read_geometry",
+      "kind": "primitive",
+      "definition": "Change the number of molecule bases in the projected window.",
+      "parameters": [
+        "read",
+        "length"
+      ],
+      "invariants": [
+        "realized molecule, start, and strand are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:quality_score_substitution",
+      "name": "quality score substitution",
+      "layer": "base_call",
+      "object": "fastq_record",
+      "kind": "primitive",
+      "definition": "Replace one quality value without changing its paired nucleotide.",
+      "parameters": [
+        "record",
+        "position",
+        "replacement_score"
+      ],
+      "invariants": [
+        "sequence, read length, and sequence-quality alignment are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:record_pair_insertion",
+      "name": "base-quality pair insertion",
+      "layer": "base_call",
+      "object": "fastq_record",
+      "kind": "primitive",
+      "definition": "Insert equal-length nucleotide and quality vectors at one FASTQ record boundary.",
+      "parameters": [
+        "record",
+        "boundary",
+        "inserted_sequence",
+        "inserted_scores"
+      ],
+      "invariants": [
+        "FASTQ sequence and quality lengths remain equal"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:record_pair_deletion",
+      "name": "base-quality pair deletion",
+      "layer": "base_call",
+      "object": "fastq_record",
+      "kind": "primitive",
+      "definition": "Delete the same contiguous interval from a FASTQ sequence and quality vector.",
+      "parameters": [
+        "record",
+        "start",
+        "length"
+      ],
+      "invariants": [
+        "FASTQ sequence and quality lengths remain equal"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:source_segment_reassignment",
+      "name": "source segment reassignment",
+      "layer": "source",
+      "object": "record_source_map",
+      "kind": "primitive",
+      "definition": "Assign one observed record interval to a different source molecule.",
+      "parameters": [
+        "record",
+        "start",
+        "stop",
+        "replacement_molecule"
+      ],
+      "invariants": [
+        "record length and sequence-quality alignment are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:molecule_copy_number_change",
+      "name": "molecule copy-number change",
+      "layer": "source",
+      "object": "molecule_pool",
+      "kind": "primitive",
+      "definition": "Change the realized multiplicity of one source molecule before reads are sampled.",
+      "parameters": [
+        "molecule",
+        "copy_number"
+      ],
+      "invariants": [
+        "the molecule sequence is unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:dataset_record_insertion",
+      "name": "dataset record insertion",
+      "layer": "dataset",
+      "object": "fastq_multiset",
+      "kind": "primitive",
+      "definition": "Insert one valid FASTQ record into the dataset multiset.",
+      "parameters": [
+        "dataset",
+        "record"
+      ],
+      "invariants": [
+        "existing FASTQ records are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:dataset_record_deletion",
+      "name": "dataset record deletion",
+      "layer": "dataset",
+      "object": "fastq_multiset",
+      "kind": "primitive",
+      "definition": "Delete one FASTQ record from the dataset multiset.",
+      "parameters": [
+        "dataset",
+        "record"
+      ],
+      "invariants": [
+        "retained FASTQ records are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:relation_link_insertion",
+      "name": "record link insertion",
+      "layer": "relation",
+      "object": "record_link",
+      "kind": "primitive",
+      "definition": "Add one declared or observed relation between FASTQ records.",
+      "parameters": [
+        "left_record",
+        "right_record",
+        "relation"
+      ],
+      "invariants": [
+        "FASTQ record bytes are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:relation_link_deletion",
+      "name": "record link deletion",
+      "layer": "relation",
+      "object": "record_link",
+      "kind": "primitive",
+      "definition": "Delete one declared or observed relation between FASTQ records.",
+      "parameters": [
+        "left_record",
+        "right_record",
+        "relation"
+      ],
+      "invariants": [
+        "FASTQ record bytes are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:relation_link_substitution",
+      "name": "record link substitution",
+      "layer": "relation",
+      "object": "record_link",
+      "kind": "primitive",
+      "definition": "Replace one endpoint or type of a relation between FASTQ records.",
+      "parameters": [
+        "link",
+        "replacement_endpoint",
+        "replacement_relation"
+      ],
+      "invariants": [
+        "FASTQ record bytes are unchanged"
+      ],
+      "basis": []
+    },
+    {
+      "id": "ERR:operator:sequence_replacement",
+      "name": "sequence replacement",
+      "layer": "nucleotide",
+      "object": "nucleotide_string",
+      "kind": "derived",
+      "definition": "Replace one nucleotide interval with another string of the same length.",
+      "parameters": [
+        "domain",
+        "target",
+        "start",
+        "length",
+        "replacement_sequence"
+      ],
+      "invariants": [
+        "sequence length is unchanged"
+      ],
+      "basis": [
+        "ERR:operator:sequence_substitution"
+      ],
+      "domains": [
+        "molecule",
+        "read_call"
+      ]
+    },
+    {
+      "id": "ERR:operator:sequence_reversal",
+      "name": "sequence reversal",
+      "layer": "nucleotide",
+      "object": "nucleotide_string",
+      "kind": "derived",
+      "definition": "Reverse the order of bases in one molecule interval without complementing them.",
+      "parameters": [
+        "molecule",
+        "start",
+        "length"
+      ],
+      "invariants": [
+        "interval length is unchanged"
+      ],
+      "basis": [
+        "ERR:operator:sequence_substitution"
+      ],
+      "domains": [
+        "molecule"
+      ]
+    },
+    {
+      "id": "ERR:operator:sequence_reverse_complement",
+      "name": "sequence reverse complement",
+      "layer": "nucleotide",
+      "object": "nucleotide_string",
+      "kind": "derived",
+      "definition": "Reverse and complement the bases in one molecule interval.",
+      "parameters": [
+        "molecule",
+        "start",
+        "length"
+      ],
+      "invariants": [
+        "interval length is unchanged"
+      ],
+      "basis": [
+        "ERR:operator:sequence_substitution"
+      ],
+      "domains": [
+        "molecule"
+      ]
+    },
+    {
+      "id": "ERR:operator:fixed_length_insertion",
+      "name": "molecule insertion with fixed primer and cycles",
+      "layer": "nucleotide",
+      "object": "nucleotide_string",
+      "kind": "derived",
+      "definition": "Insert bases in the sequenced interval while retaining the same physical primer, strand, and cycle count. Move the primer interval when the edit precedes it, then project the read; terminal read bases are clipped.",
+      "parameters": [
+        "molecule",
+        "boundary",
+        "inserted_sequence",
+        "read_geometry"
+      ],
+      "invariants": [
+        "observed read length and bases before the insertion are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:sequence_insertion"
+      ],
+      "domains": [
+        "molecule"
+      ]
+    },
+    {
+      "id": "ERR:operator:region_replacement",
+      "name": "region replacement",
+      "layer": "region",
+      "object": "oriented_region_word",
+      "kind": "derived",
+      "definition": "Delete one realized region and insert a replacement at the same boundary.",
+      "parameters": [
+        "molecule",
+        "region_index",
+        "replacement_region"
+      ],
+      "invariants": [
+        "the order of retained regions is unchanged"
+      ],
+      "basis": [
+        "ERR:operator:region_deletion",
+        "ERR:operator:region_insertion"
+      ]
+    },
+    {
+      "id": "ERR:operator:region_duplication",
+      "name": "region duplication",
+      "layer": "region",
+      "object": "oriented_region_word",
+      "kind": "derived",
+      "definition": "Insert a copy of an existing realized region next to its source region.",
+      "parameters": [
+        "molecule",
+        "region_index"
+      ],
+      "invariants": [
+        "the source and all existing regions are retained"
+      ],
+      "basis": [
+        "ERR:operator:region_insertion"
+      ]
+    },
+    {
+      "id": "ERR:operator:projection_anchor_selection",
+      "name": "alternate primer selection",
+      "layer": "projection",
+      "object": "read_geometry",
+      "kind": "derived",
+      "definition": "Select another declared primer whose implied start differs from the baseline start.",
+      "parameters": [
+        "read",
+        "anchor"
+      ],
+      "invariants": [
+        "realized molecule, strand, and projection length are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:projection_start_shift"
+      ]
+    },
+    {
+      "id": "ERR:operator:read_truncation",
+      "name": "read truncation",
+      "layer": "projection",
+      "object": "read_geometry",
+      "kind": "derived",
+      "definition": "Restrict a read projection to a shorter length.",
+      "parameters": [
+        "read",
+        "shorter_length"
+      ],
+      "invariants": [
+        "read start and strand are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:projection_length_change"
+      ]
+    },
+    {
+      "id": "ERR:operator:orientation_reversal",
+      "name": "same-window read reverse complement",
+      "layer": "projection",
+      "object": "read_geometry",
+      "kind": "derived",
+      "definition": "Emit the reverse complement of the same molecule window by toggling its strand.",
+      "parameters": [
+        "read"
+      ],
+      "invariants": [
+        "realized molecule window and read length are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:projection_strand_selection"
+      ]
+    },
+    {
+      "id": "ERR:operator:opposite_strand_priming",
+      "name": "same-primer opposite-strand projection",
+      "layer": "projection",
+      "object": "read_geometry",
+      "kind": "derived",
+      "definition": "Sequence from the opposite side of the same primer, changing both the molecule window and emitted strand.",
+      "parameters": [
+        "read",
+        "primer"
+      ],
+      "invariants": [
+        "realized molecule, primer identity, and read length are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:projection_start_shift",
+        "ERR:operator:projection_strand_selection"
+      ]
+    },
+    {
+      "id": "ERR:operator:chimera",
+      "name": "chimeric source read",
+      "layer": "source",
+      "object": "record_source_map",
+      "kind": "derived",
+      "definition": "Assign a proper prefix and suffix of one record to two different source molecules.",
+      "parameters": [
+        "record",
+        "junction",
+        "left_molecule",
+        "right_molecule"
+      ],
+      "invariants": [
+        "record length and sequence-quality alignment are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:source_segment_reassignment"
+      ]
+    },
+    {
+      "id": "ERR:operator:foreign_source_read",
+      "name": "foreign-source read",
+      "layer": "source",
+      "object": "record_source_map",
+      "kind": "derived",
+      "definition": "Assign an entire observed record to a source outside the declared assay population.",
+      "parameters": [
+        "record",
+        "replacement_molecule"
+      ],
+      "invariants": [
+        "record length and sequence-quality alignment are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:source_segment_reassignment"
+      ]
+    },
+    {
+      "id": "ERR:operator:file_swap",
+      "name": "file assignment swap",
+      "layer": "assignment",
+      "object": "file_read_binding",
+      "kind": "derived",
+      "definition": "Exchange the declared file or read targets of two supplied FASTQ inputs.",
+      "parameters": [
+        "left_input",
+        "right_input"
+      ],
+      "invariants": [
+        "FASTQ bytes and the set of bindings are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:assignment_binding_substitution",
+        "ERR:operator:assignment_binding_substitution"
+      ]
+    },
+    {
+      "id": "ERR:operator:dataset_record_replacement",
+      "name": "dataset record replacement",
+      "layer": "dataset",
+      "object": "fastq_multiset",
+      "kind": "derived",
+      "definition": "Delete one FASTQ record and insert a valid replacement record.",
+      "parameters": [
+        "dataset",
+        "record",
+        "replacement_record"
+      ],
+      "invariants": [
+        "dataset record count is unchanged"
+      ],
+      "basis": [
+        "ERR:operator:dataset_record_deletion",
+        "ERR:operator:dataset_record_insertion"
+      ]
+    },
+    {
+      "id": "ERR:operator:dataset_record_duplication",
+      "name": "dataset record duplication",
+      "layer": "dataset",
+      "object": "fastq_multiset",
+      "kind": "derived",
+      "definition": "Insert a copy of an existing FASTQ record.",
+      "parameters": [
+        "dataset",
+        "record"
+      ],
+      "invariants": [
+        "existing FASTQ records are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:dataset_record_insertion"
+      ]
+    },
+    {
+      "id": "ERR:operator:diversity_collapse",
+      "name": "sequence diversity collapse",
+      "layer": "source",
+      "object": "molecule_pool",
+      "kind": "derived",
+      "definition": "Change source-molecule multiplicities so sampled region sequences occupy a smaller effective support.",
+      "parameters": [
+        "molecules",
+        "copy_numbers"
+      ],
+      "invariants": [
+        "source molecule sequences are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:molecule_copy_number_change"
+      ]
+    },
+    {
+      "id": "ERR:operator:relation_reassignment",
+      "name": "record relation reassignment",
+      "layer": "relation",
+      "object": "record_link",
+      "kind": "derived",
+      "definition": "Replace the linked partner of one FASTQ record while retaining both records.",
+      "parameters": [
+        "record",
+        "replacement_partner",
+        "relation"
+      ],
+      "invariants": [
+        "FASTQ record bytes and record count are unchanged"
+      ],
+      "basis": [
+        "ERR:operator:relation_link_substitution"
+      ]
+    }
+  ],
+  "discrepancies": [
+    {
+      "id": "ERR:discrepancy:input_assignment",
+      "name": "input assignment disagreement",
+      "definition": "Supplied FASTQ inputs do not map one-to-one onto the files and reads declared for the selected modality.",
+      "unit": "input_set",
+      "seqcheck_checks": [
+        "input_check"
+      ],
+      "metrics": [
+        "expected_file_mappings",
+        "supplied_input_paths",
+        "matched_inputs",
+        "missing_expected_file_ids"
+      ],
+      "compatible_operators": [
+        "ERR:operator:assignment_binding_insertion",
+        "ERR:operator:assignment_binding_deletion",
+        "ERR:operator:assignment_binding_substitution",
+        "ERR:operator:file_swap",
+        "ERR:operator:declaration_node_insertion",
+        "ERR:operator:declaration_node_deletion",
+        "ERR:operator:declaration_value_substitution"
+      ],
+      "limitation": "The observed mapping does not determine whether the supplied files or the declaration should be changed."
+    },
+    {
+      "id": "ERR:discrepancy:read_length",
+      "name": "read length disagreement",
+      "definition": "An observed read length lies outside its declared seqspec length interval.",
+      "unit": "read",
+      "seqcheck_checks": [
+        "length"
+      ],
+      "metrics": [
+        "out_of_range_count",
+        "out_of_range_fraction"
+      ],
+      "compatible_operators": [
+        "ERR:operator:record_pair_insertion",
+        "ERR:operator:record_pair_deletion",
+        "ERR:operator:projection_length_change",
+        "ERR:operator:read_truncation",
+        "ERR:operator:dataset_record_replacement",
+        "ERR:operator:declaration_value_substitution"
+      ],
+      "limitation": "Equal observed lengths do not establish that the read contains the correct molecule interval."
+    },
+    {
+      "id": "ERR:discrepancy:region_coverage",
+      "name": "region coverage disagreement",
+      "definition": "An observed read does not fully cover a region that its declared projection is expected to cover.",
+      "unit": "region",
+      "seqcheck_checks": [
+        "coverage"
+      ],
+      "metrics": [
+        "covered_count",
+        "covered_fraction"
+      ],
+      "compatible_operators": [
+        "ERR:operator:record_pair_deletion",
+        "ERR:operator:projection_start_shift",
+        "ERR:operator:projection_length_change",
+        "ERR:operator:projection_anchor_selection",
+        "ERR:operator:read_truncation",
+        "ERR:operator:opposite_strand_priming",
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:chimera",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:dataset_record_replacement",
+        "ERR:operator:declaration_value_substitution"
+      ],
+      "limitation": "Coverage loss identifies the unobserved region but not why the projection ended or shifted."
+    },
+    {
+      "id": "ERR:discrepancy:fixed_sequence",
+      "name": "fixed-sequence disagreement",
+      "definition": "The observed bases in a covered fixed region do not equal its declared sequence in the expected orientation.",
+      "unit": "region",
+      "seqcheck_checks": [
+        "fixed"
+      ],
+      "metrics": [
+        "exact_match_fraction",
+        "top_nonmatching_sequences",
+        "orientation_counts"
+      ],
+      "compatible_operators": [
+        "ERR:operator:sequence_substitution",
+        "ERR:operator:sequence_insertion",
+        "ERR:operator:sequence_deletion",
+        "ERR:operator:sequence_replacement",
+        "ERR:operator:sequence_reversal",
+        "ERR:operator:sequence_reverse_complement",
+        "ERR:operator:fixed_length_insertion",
+        "ERR:operator:record_pair_insertion",
+        "ERR:operator:record_pair_deletion",
+        "ERR:operator:region_insertion",
+        "ERR:operator:region_deletion",
+        "ERR:operator:region_permutation",
+        "ERR:operator:region_orientation_flip",
+        "ERR:operator:region_replacement",
+        "ERR:operator:region_duplication",
+        "ERR:operator:projection_start_shift",
+        "ERR:operator:projection_strand_selection",
+        "ERR:operator:projection_anchor_selection",
+        "ERR:operator:orientation_reversal",
+        "ERR:operator:opposite_strand_priming",
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:chimera",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:dataset_record_replacement",
+        "ERR:operator:declaration_value_substitution"
+      ],
+      "limitation": "A sequence mismatch does not identify which compatible transformation produced it."
+    },
+    {
+      "id": "ERR:discrepancy:onlist_membership",
+      "name": "onlist membership disagreement",
+      "definition": "The observed bases in a covered onlist region are absent from the declared sequence set.",
+      "unit": "region",
+      "seqcheck_checks": [
+        "onlist"
+      ],
+      "metrics": [
+        "exact_onlist_fraction",
+        "offlist_count",
+        "top_offlist_sequences"
+      ],
+      "compatible_operators": [
+        "ERR:operator:sequence_substitution",
+        "ERR:operator:sequence_insertion",
+        "ERR:operator:sequence_deletion",
+        "ERR:operator:sequence_replacement",
+        "ERR:operator:sequence_reversal",
+        "ERR:operator:sequence_reverse_complement",
+        "ERR:operator:fixed_length_insertion",
+        "ERR:operator:record_pair_insertion",
+        "ERR:operator:record_pair_deletion",
+        "ERR:operator:region_insertion",
+        "ERR:operator:region_deletion",
+        "ERR:operator:region_permutation",
+        "ERR:operator:region_orientation_flip",
+        "ERR:operator:region_replacement",
+        "ERR:operator:region_duplication",
+        "ERR:operator:projection_start_shift",
+        "ERR:operator:projection_strand_selection",
+        "ERR:operator:projection_anchor_selection",
+        "ERR:operator:orientation_reversal",
+        "ERR:operator:opposite_strand_priming",
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:chimera",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:dataset_record_replacement",
+        "ERR:operator:declaration_value_substitution"
+      ],
+      "limitation": "Absence from the declared set does not determine whether the observed sequence or the declared set is wrong."
+    },
+    {
+      "id": "ERR:discrepancy:constrained_sequence_offset",
+      "name": "constrained-sequence offset",
+      "definition": "A fixed or onlist sequence matches away from its declared read coordinate.",
+      "unit": "region",
+      "seqcheck_checks": [
+        "fixed",
+        "onlist"
+      ],
+      "metrics": [
+        "offset_histogram",
+        "read_offset_histogram",
+        "displaced_fraction"
+      ],
+      "compatible_operators": [
+        "ERR:operator:sequence_insertion",
+        "ERR:operator:sequence_deletion",
+        "ERR:operator:fixed_length_insertion",
+        "ERR:operator:record_pair_insertion",
+        "ERR:operator:record_pair_deletion",
+        "ERR:operator:region_insertion",
+        "ERR:operator:region_deletion",
+        "ERR:operator:region_permutation",
+        "ERR:operator:region_duplication",
+        "ERR:operator:projection_start_shift",
+        "ERR:operator:projection_anchor_selection",
+        "ERR:operator:opposite_strand_priming",
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:chimera",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:dataset_record_replacement",
+        "ERR:operator:declaration_value_substitution",
+        "ERR:operator:declaration_child_permutation"
+      ],
+      "limitation": "Repeated motifs and multiple valid onlist windows can make an offset non-unique."
+    },
+    {
+      "id": "ERR:discrepancy:primer_placement",
+      "name": "primer placement disagreement",
+      "definition": "The declared primer sequence is absent from its expected read location or appears at a different location.",
+      "unit": "read",
+      "seqcheck_checks": [
+        "primer"
+      ],
+      "metrics": [
+        "forward_start_hit_fraction",
+        "forward_internal_hit_fraction",
+        "reverse_complement_start_hit_fraction",
+        "reverse_complement_internal_hit_fraction",
+        "absent_fraction"
+      ],
+      "compatible_operators": [
+        "ERR:operator:sequence_substitution",
+        "ERR:operator:sequence_insertion",
+        "ERR:operator:sequence_deletion",
+        "ERR:operator:sequence_replacement",
+        "ERR:operator:sequence_reversal",
+        "ERR:operator:sequence_reverse_complement",
+        "ERR:operator:fixed_length_insertion",
+        "ERR:operator:record_pair_insertion",
+        "ERR:operator:record_pair_deletion",
+        "ERR:operator:region_insertion",
+        "ERR:operator:region_deletion",
+        "ERR:operator:region_permutation",
+        "ERR:operator:region_orientation_flip",
+        "ERR:operator:region_replacement",
+        "ERR:operator:region_duplication",
+        "ERR:operator:projection_start_shift",
+        "ERR:operator:projection_strand_selection",
+        "ERR:operator:projection_anchor_selection",
+        "ERR:operator:orientation_reversal",
+        "ERR:operator:opposite_strand_priming",
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:chimera",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:dataset_record_replacement",
+        "ERR:operator:declaration_value_substitution"
+      ],
+      "limitation": "Primer evidence can be shared by a changed anchor, strand, coordinate, sequence, or declaration."
+    },
+    {
+      "id": "ERR:discrepancy:orientation",
+      "name": "read orientation disagreement",
+      "definition": "Observed constrained sequences support an orientation other than the declared read and region orientations.",
+      "unit": "read",
+      "seqcheck_checks": [
+        "fixed",
+        "primer"
+      ],
+      "metrics": [
+        "orientation_counts",
+        "forward_start_hit_fraction",
+        "reverse_complement_start_hit_fraction"
+      ],
+      "compatible_operators": [
+        "ERR:operator:sequence_reversal",
+        "ERR:operator:sequence_reverse_complement",
+        "ERR:operator:region_orientation_flip",
+        "ERR:operator:projection_strand_selection",
+        "ERR:operator:orientation_reversal",
+        "ERR:operator:opposite_strand_priming",
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:chimera",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:assignment_binding_substitution",
+        "ERR:operator:file_swap",
+        "ERR:operator:declaration_value_substitution"
+      ],
+      "limitation": "Palindromic or unconstrained sequence cannot distinguish the two orientations."
+    },
+    {
+      "id": "ERR:discrepancy:base_quality",
+      "name": "base-quality disagreement",
+      "definition": "Observed Phred values fall below the configured threshold more often than allowed for a region or region position.",
+      "unit": "region_position",
+      "seqcheck_checks": [
+        "quality"
+      ],
+      "metrics": [
+        "low_quality_base_fraction",
+        "position_quality",
+        "maximum_position_low_quality_fraction"
+      ],
+      "compatible_operators": [
+        "ERR:operator:quality_score_substitution",
+        "ERR:operator:record_pair_insertion",
+        "ERR:operator:record_pair_deletion",
+        "ERR:operator:dataset_record_replacement"
+      ],
+      "limitation": "A Phred pattern measures reported uncertainty and does not identify its source."
+    },
+    {
+      "id": "ERR:discrepancy:random_sequence_diversity",
+      "name": "random-region diversity disagreement",
+      "definition": "The observed sequence distribution in a declared random region differs from an explicitly named diversity reference or contains ambiguous calls.",
+      "unit": "region_dataset",
+      "seqcheck_checks": [
+        "random"
+      ],
+      "metrics": [
+        "unique_sequence_fraction",
+        "sequence_entropy_fraction",
+        "uniform_expected_entropy_bits",
+        "sequence_entropy_uniform_ratio",
+        "ambiguous_sequence_fraction"
+      ],
+      "compatible_operators": [
+        "ERR:operator:sequence_replacement",
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:molecule_copy_number_change",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:dataset_record_insertion",
+        "ERR:operator:dataset_record_deletion",
+        "ERR:operator:dataset_record_replacement",
+        "ERR:operator:dataset_record_duplication",
+        "ERR:operator:diversity_collapse"
+      ],
+      "limitation": "A random seqspec region declares sequence support, not a uniform distribution; entropy interpretation requires an explicit sampling prior."
+    },
+    {
+      "id": "ERR:discrepancy:overlap_sequence",
+      "name": "read-overlap disagreement",
+      "definition": "Two supplied reads disagree at molecule bases that their declared projections both observe.",
+      "unit": "read_pair_region",
+      "seqcheck_checks": [
+        "overlap"
+      ],
+      "metrics": [
+        "mismatch_fraction",
+        "agreement_fraction",
+        "position_agreement",
+        "maximum_position_mismatch_fraction"
+      ],
+      "compatible_operators": [
+        "ERR:operator:sequence_substitution",
+        "ERR:operator:sequence_insertion",
+        "ERR:operator:sequence_deletion",
+        "ERR:operator:record_pair_insertion",
+        "ERR:operator:record_pair_deletion",
+        "ERR:operator:region_insertion",
+        "ERR:operator:region_deletion",
+        "ERR:operator:region_permutation",
+        "ERR:operator:region_orientation_flip",
+        "ERR:operator:projection_start_shift",
+        "ERR:operator:projection_strand_selection",
+        "ERR:operator:projection_anchor_selection",
+        "ERR:operator:orientation_reversal",
+        "ERR:operator:opposite_strand_priming",
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:chimera",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:relation_link_substitution",
+        "ERR:operator:relation_reassignment",
+        "ERR:operator:file_swap",
+        "ERR:operator:dataset_record_replacement"
+      ],
+      "limitation": "A mismatch localizes disagreement between the reads but does not determine which read is correct."
+    },
+    {
+      "id": "ERR:discrepancy:record_relation",
+      "name": "record relation disagreement",
+      "definition": "The observed count or pairing of related FASTQ records is inconsistent across inputs.",
+      "unit": "input_pair",
+      "seqcheck_checks": [
+        "overlap"
+      ],
+      "metrics": [
+        "paired_record_count",
+        "record_count_consistent"
+      ],
+      "compatible_operators": [
+        "ERR:operator:source_segment_reassignment",
+        "ERR:operator:chimera",
+        "ERR:operator:foreign_source_read",
+        "ERR:operator:dataset_record_insertion",
+        "ERR:operator:dataset_record_deletion",
+        "ERR:operator:dataset_record_replacement",
+        "ERR:operator:relation_link_insertion",
+        "ERR:operator:relation_link_deletion",
+        "ERR:operator:relation_link_substitution",
+        "ERR:operator:relation_reassignment"
+      ],
+      "limitation": "Count agreement does not prove that individual records are linked to the correct partners."
+    }
+  ]
+}

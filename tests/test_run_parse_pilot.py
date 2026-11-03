@@ -184,7 +184,7 @@ class ParsePilotTests(unittest.TestCase):
         self.assertEqual(resources[0]["observed_content_md5"], content_md5)
 
     def test_materializes_declared_errors_at_exact_fractions(self) -> None:
-        clean = records()
+        clean = records(10_000)
         spec = parse_spec()
         for region_id in MODULE.FIXED_REGION_IDS:
             region = MODULE.perturb.find_region(spec, region_id)
@@ -197,27 +197,148 @@ class ParsePilotTests(unittest.TestCase):
         )
         indexed = {value["condition_id"]: value for value in conditions}
 
-        self.assertEqual(len(conditions), 9)
-        self.assertEqual(indexed["truncate_1pct"]["records_changed"], 1)
-        self.assertEqual(indexed["truncate_10pct"]["records_changed"], 10)
-        self.assertEqual(indexed["linker_1_substitution_1pct"]["records_changed"], 1)
-        self.assertEqual(indexed["barcode_3_offlist_10pct"]["records_changed"], 10)
+        self.assertEqual(len(conditions), 37)
+        self.assertEqual(indexed["truncate_0p01pct"]["records_changed"], 1)
+        self.assertEqual(indexed["truncate_0p1pct"]["records_changed"], 10)
+        self.assertEqual(indexed["truncate_1pct"]["records_changed"], 100)
+        self.assertEqual(indexed["truncate_10pct"]["records_changed"], 1_000)
+        self.assertEqual(indexed["linker_1_substitution_1pct"]["records_changed"], 100)
+        self.assertEqual(indexed["barcode_3_offlist_10pct"]["records_changed"], 1_000)
+        self.assertEqual(indexed["boundary_insertion_10pct"]["records_changed"], 1_000)
+        self.assertEqual(indexed["boundary_insertion_20pct"]["records_changed"], 2_000)
+        self.assertEqual(
+            indexed["boundary_insertion_2nt_10pct"]["records_changed"], 1_000
+        )
+        self.assertEqual(
+            indexed["boundary_insertion_2nt_20pct"]["records_changed"], 2_000
+        )
+        self.assertEqual(indexed["prefix_insertion_10pct"]["records_changed"], 1_000)
+        self.assertEqual(indexed["prefix_insertion_20pct"]["records_changed"], 2_000)
+        self.assertEqual(
+            indexed["prefix_insertion_2nt_10pct"]["records_changed"], 1_000
+        )
+        self.assertEqual(
+            indexed["prefix_insertion_2nt_20pct"]["records_changed"], 2_000
+        )
 
         truncated = indexed["truncate_1pct"]["records"]
-        self.assertEqual(sum(len(value[1].strip()) == 78 for value in truncated), 1)
+        self.assertEqual(sum(len(value[1].strip()) == 78 for value in truncated), 100)
         offlist = indexed["barcode_3_offlist_10pct"]["records"]
         self.assertEqual(
-            sum(value[1].strip()[10:18] != b"ACGTACGT" for value in offlist), 10
+            sum(value[1].strip()[10:18] != b"ACGTACGT" for value in offlist), 1_000
         )
         fixed = indexed["linker_1_substitution_10pct"]["records"]
         expected_linker = b"ATCCACGTGCTTGAGACTGTGG"
         self.assertEqual(
-            sum(value[1].strip()[56:78] != expected_linker for value in fixed), 10
+            sum(value[1].strip()[56:78] != expected_linker for value in fixed), 1_000
+        )
+        self.assertEqual(
+            indexed["linker_1_substitution_10pct"]["mutation"]["target"]["details"][
+                "target_position"
+            ],
+            67,
+        )
+        inserted = indexed["boundary_insertion_10pct"]["records"]
+        original_sequence = clean[0][1].strip()
+        changed_sequences = [
+            value[1].strip()
+            for value in inserted
+            if value[1].strip() != original_sequence
+        ]
+        self.assertEqual(len(changed_sequences), 1_000)
+        self.assertTrue(
+            all(len(value) == len(original_sequence) for value in changed_sequences)
+        )
+        self.assertTrue(
+            all(value[:18] == original_sequence[:18] for value in changed_sequences)
+        )
+        self.assertTrue(
+            all(value[19:49] == original_sequence[18:48] for value in changed_sequences)
+        )
+        inserted_two = indexed["boundary_insertion_2nt_10pct"]["records"]
+        changed_two_sequences = [
+            value[1].strip()
+            for value in inserted_two
+            if value[1].strip() != original_sequence
+        ]
+        self.assertEqual(len(changed_two_sequences), 1_000)
+        self.assertTrue(
+            all(len(value) == len(original_sequence) for value in changed_two_sequences)
+        )
+        self.assertTrue(
+            all(value[:18] == original_sequence[:18] for value in changed_two_sequences)
+        )
+        self.assertTrue(
+            all(
+                value[20:50] == original_sequence[18:48]
+                for value in changed_two_sequences
+            )
+        )
+        self.assertEqual(
+            indexed["boundary_insertion_2nt_10pct"]["mutation"]["target"]["details"][
+                "inserted_bases"
+            ],
+            2,
+        )
+        prefixed = indexed["prefix_insertion_10pct"]["records"]
+        changed_prefixed = [
+            value[1].strip()
+            for value in prefixed
+            if value[1].strip() != original_sequence
+        ]
+        self.assertEqual(len(changed_prefixed), 1_000)
+        self.assertTrue(all(value[0:1] == b"A" for value in changed_prefixed))
+        self.assertTrue(
+            all(value[1:11] == original_sequence[0:10] for value in changed_prefixed)
+        )
+        prefixed_two = indexed["prefix_insertion_2nt_10pct"]["records"]
+        changed_prefixed_two = [
+            value[1].strip()
+            for value in prefixed_two
+            if value[1].strip() != original_sequence
+        ]
+        self.assertEqual(len(changed_prefixed_two), 1_000)
+        self.assertTrue(all(value[0:2] == b"AA" for value in changed_prefixed_two))
+        self.assertTrue(
+            all(
+                value[2:12] == original_sequence[0:10] for value in changed_prefixed_two
+            )
+        )
+        prefix_details = indexed["prefix_insertion_2nt_10pct"]["mutation"]["target"][
+            "details"
+        ]
+        self.assertEqual(prefix_details["insertion_site"], "prefix")
+        self.assertEqual(prefix_details["target_position"], 0)
+        self.assertEqual(prefix_details["inserted_sequence"], "AA")
+        self.assertEqual(
+            indexed["prefix_insertion_2nt_10pct"]["targets"][0],
+            MODULE.metric_target("random", "umi", "sequence_entropy_fraction"),
+        )
+        self.assertEqual(
+            indexed["prefix_insertion_10pct"]["mutation"][
+                "selected_record_ids_sha256"
+            ],
+            indexed["boundary_insertion_10pct"]["mutation"][
+                "selected_record_ids_sha256"
+            ],
+        )
+        self.assertEqual(
+            indexed["prefix_insertion_2nt_10pct"]["mutation"][
+                "selected_record_ids_sha256"
+            ],
+            indexed["boundary_insertion_2nt_10pct"]["mutation"][
+                "selected_record_ids_sha256"
+            ],
         )
 
         shifted = indexed["boundary_shift_1bp"]["spec"]
         self.assertEqual(MODULE.perturb.find_region(shifted, "linker-2")["max_len"], 29)
         self.assertEqual(MODULE.perturb.find_region(shifted, "barcode-3")["max_len"], 9)
+        shifted = indexed["boundary_shift_4bp"]["spec"]
+        self.assertEqual(MODULE.perturb.find_region(shifted, "linker-2")["max_len"], 26)
+        self.assertEqual(
+            MODULE.perturb.find_region(shifted, "barcode-3")["max_len"], 12
+        )
         quality = indexed["quality_phred10"]["records"]
         self.assertEqual([value[1] for value in clean], [value[1] for value in quality])
         self.assertNotEqual(
@@ -230,6 +351,17 @@ class ParsePilotTests(unittest.TestCase):
                 for region_id in MODULE.READ_SPANS
             ],
         )
+        profile = indexed["quality_by_region"]["records"][0][3].strip()
+        for region_id, (start, stop) in MODULE.READ_SPANS.items():
+            self.assertEqual(
+                profile[start:stop],
+                bytes([MODULE.REGION_QUALITY_PHRED[region_id] + 33]) * (stop - start),
+            )
+
+    def test_fraction_labels_preserve_subpercent_severity(self) -> None:
+        self.assertEqual(MODULE.fraction_label(0.0001), "0p01pct")
+        self.assertEqual(MODULE.fraction_label(0.001), "0p1pct")
+        self.assertEqual(MODULE.fraction_label(0.01), "1pct")
 
     def test_corrects_parse_negative_strand_resources_without_mutating_source(
         self,

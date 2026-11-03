@@ -3,7 +3,7 @@ use crate::html_report::{
 };
 use anyhow::{Context, Result};
 use clap::Args;
-use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Args)]
@@ -11,7 +11,7 @@ pub struct ReportArgs {
     #[arg(
         short = 'i',
         long = "input",
-        help = "Path to a seqcheck JSON report",
+        help = "Path to a seqcheck JSON report, or - for stdin",
         value_name = "REPORT",
         required = true
     )]
@@ -37,7 +37,16 @@ pub struct ReportArgs {
 
 pub fn run(args: &ReportArgs) -> Result<()> {
     let report = load_report_json(&args.input)?;
-    let lib_data = load_optional_seqspec_lib_data(&args.input, &report, args.spec.as_deref());
+    let lib_data = if let Some(path) = &args.spec {
+        let spec = seqspec::utils::load_spec_path(path)
+            .with_context(|| format!("failed to load requested report spec {}", path.display()))?;
+        Some(crate::html_report::build_seqspec_lib_data(
+            &spec,
+            &report.meta.modality,
+        )?)
+    } else {
+        load_optional_seqspec_lib_data(&args.input, &report, None)
+    };
     let generated_at = generated_timestamp_utc();
     let html = render_report_html(
         &report,
@@ -47,8 +56,9 @@ pub fn run(args: &ReportArgs) -> Result<()> {
         &args.output,
     )?;
 
-    fs::write(&args.output, html)
-        .with_context(|| format!("failed to write {}", args.output.display()))?;
+    let mut output = crate::record_output::RecordOutput::new(Some(&args.output))?;
+    output.writer.write_all(html.as_bytes())?;
+    output.finish()?;
 
     Ok(())
 }

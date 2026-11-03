@@ -1,4 +1,6 @@
-use crate::report::{AssessmentType, Report};
+use crate::report::Report;
+#[cfg(test)]
+use crate::timestamp::format_unix_timestamp_utc;
 use anyhow::{Context, Result};
 use seqspec::assay::{Assay, LibKit, LibProtocol, SeqKit, SeqProtocol};
 use seqspec::file::File as SeqspecFile;
@@ -8,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const TEMPLATE_HTML: &str = include_str!("report_assets/template.html");
@@ -104,9 +107,15 @@ struct RegionSpan {
 }
 
 pub fn load_report_json(path: &Path) -> Result<Report> {
+    if path == Path::new("-") {
+        return read_report_json(std::io::stdin().lock());
+    }
     let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let report: Report = serde_json::from_reader(file)
-        .with_context(|| format!("failed to parse JSON report from {}", path.display()))?;
+    read_report_json(file)
+}
+
+pub fn read_report_json(reader: impl std::io::Read) -> Result<Report> {
+    let report: Report = serde_json::from_reader(reader).context("failed to parse JSON report")?;
     report.validate().context("report JSON failed validation")?;
     Ok(report)
 }
@@ -133,24 +142,39 @@ pub fn render_report_html(
     )?);
     let app_js = APP_JS.replace("</script", "<\\/script");
 
-    Ok(TEMPLATE_HTML
-        .replace("__SEQCHECK_STYLE__", STYLE_CSS)
-        .replace("__SEQCHECK_REPORT_JSON__", &report_json)
-        .replace("__SEQSPEC_LIB_JSON__", &lib_json)
-        .replace("__SEQCHECK_GENERATED_AT__", &generated_at_json)
-        .replace("__SEQCHECK_REPOSITORY__", &repository_json)
-        .replace("__SEQCHECK_VERSION__", &version_json)
-        .replace("__SEQCHECK_REPORT_INPUT__", &report_input_json)
-        .replace("__SEQCHECK_REPORT_OUTPUT__", &report_output_json)
-        .replace("__SEQCHECK_APP_JS__", &app_js))
+    let slots = [
+        ("__SEQCHECK_STYLE__", STYLE_CSS),
+        ("__SEQCHECK_REPORT_JSON__", report_json.as_str()),
+        ("__SEQSPEC_LIB_JSON__", lib_json.as_str()),
+        ("__SEQCHECK_GENERATED_AT__", generated_at_json.as_str()),
+        ("__SEQCHECK_REPOSITORY__", repository_json.as_str()),
+        ("__SEQCHECK_VERSION__", version_json.as_str()),
+        ("__SEQCHECK_REPORT_INPUT__", report_input_json.as_str()),
+        ("__SEQCHECK_REPORT_OUTPUT__", report_output_json.as_str()),
+        ("__SEQCHECK_APP_JS__", app_js.as_str()),
+    ];
+    // Only scan the template, never data inserted into it.
+    let mut remaining = TEMPLATE_HTML;
+    let mut html = String::new();
+    while let Some((offset, key, value)) = slots
+        .iter()
+        .filter_map(|(key, value)| remaining.find(key).map(|offset| (offset, *key, *value)))
+        .min_by_key(|(offset, _, _)| *offset)
+    {
+        html.push_str(&remaining[..offset]);
+        html.push_str(value);
+        remaining = &remaining[offset + key.len()..];
+    }
+    html.push_str(remaining);
+    Ok(html)
 }
 
 pub fn load_optional_seqspec_lib_data(
-    report_path: &Path,
+    _report_path: &Path,
     report: &Report,
     spec_override: Option<&Path>,
 ) -> Option<SeqspecLibData> {
-    let spec_path = resolve_spec_path(report_path, report, spec_override)?;
+    let spec_path = resolve_spec_path(report, spec_override)?;
     let assay = seqspec::utils::load_spec_path(&spec_path).ok()?;
     build_seqspec_lib_data(&assay, &report.meta.modality).ok()
 }
@@ -222,37 +246,9 @@ pub fn build_seqspec_lib_data(spec: &Assay, modality: &str) -> Result<SeqspecLib
     })
 }
 
-pub fn severity_rank(assessment_type: &AssessmentType) -> usize {
-    match assessment_type {
-        AssessmentType::Error => 0,
-        AssessmentType::Warning => 1,
-        AssessmentType::Interpretation => 2,
-        AssessmentType::Pass => 3,
-    }
-}
+pub use crate::timestamp::generated_timestamp_utc;
 
-pub fn severity_label(assessment_type: &AssessmentType) -> &'static str {
-    match assessment_type {
-        AssessmentType::Interpretation => "info",
-        AssessmentType::Error => "error",
-        AssessmentType::Warning => "warning",
-        AssessmentType::Pass => "pass",
-    }
-}
-
-pub fn generated_timestamp_utc() -> String {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format_unix_timestamp_utc(seconds)
-}
-
-fn resolve_spec_path(
-    report_path: &Path,
-    report: &Report,
-    spec_override: Option<&Path>,
-) -> Option<PathBuf> {
+fn resolve_spec_path(report: &Report, spec_override: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = spec_override {
         return Some(path.to_path_buf());
     }
@@ -266,11 +262,7 @@ fn resolve_spec_path(
     }
 
     let spec_path = PathBuf::from(spec_source);
-    if spec_path.is_absolute() || spec_path.exists() {
-        return Some(spec_path);
-    }
-
-    report_path.parent().map(|parent| parent.join(spec_path))
+    spec_path.is_absolute().then_some(spec_path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -468,41 +460,15 @@ fn lib_kit_rows(entries: Option<&Vec<LibKit>>, modality: &str) -> Vec<SeqspecMet
 }
 
 fn escape_script_json(json: &str) -> String {
-    json.replace("</", "<\\/")
-}
-
-fn format_unix_timestamp_utc(seconds_since_epoch: u64) -> String {
-    let days = (seconds_since_epoch / 86_400) as i64;
-    let seconds_of_day = (seconds_since_epoch % 86_400) as u32;
-    let hour = seconds_of_day / 3_600;
-    let minute = (seconds_of_day % 3_600) / 60;
-    let second = seconds_of_day % 60;
-    let (year, month, day) = civil_from_days(days);
-
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    let year = year + if month <= 2 { 1 } else { 0 };
-
-    (year, month as u32, day as u32)
+    json.replace('<', "\\u003c")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::report::{
-        Assessment, AtomicResult, MetricData, MetricDataKind, MetricItem, ReportMeta,
+        Assessment, AssessmentType, AtomicResult, MetricData, MetricDataKind, MetricItem,
+        ReportMeta,
     };
     use seqspec::read::Read;
     use seqspec::region::Region;
@@ -513,6 +479,7 @@ mod tests {
         Report {
             report_schema_version: "0.1.0".to_string(),
             meta: ReportMeta {
+                seqcheck_version: None,
                 command: "check".to_string(),
                 spec: "tests/fixtures/synthetic/spec.yaml".to_string(),
                 modality: "rna".to_string(),
@@ -858,16 +825,38 @@ mod tests {
     }
 
     #[test]
-    fn test_severity_helpers_match_ui_contract() {
-        assert_eq!(severity_rank(&AssessmentType::Error), 0);
-        assert_eq!(severity_rank(&AssessmentType::Warning), 1);
-        assert_eq!(severity_rank(&AssessmentType::Interpretation), 2);
-        assert_eq!(severity_rank(&AssessmentType::Pass), 3);
+    fn test_template_tokens_and_script_syntax_remain_literal_data() {
+        let mut report = sample_report();
+        report.meta.spec = "__SEQCHECK_VERSION__<!--<script></script>".into();
+        let html = render_report_html(
+            &report,
+            None,
+            "now",
+            Path::new("report.json"),
+            Path::new("report.html"),
+        )
+        .unwrap();
+        let payload = html
+            .split("id=\"seqcheck-report-data\">\n")
+            .nth(1)
+            .unwrap()
+            .split("</script>")
+            .next()
+            .unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(decoded["meta"]["spec"], report.meta.spec);
+        assert!(!payload.contains('<'));
+    }
 
-        assert_eq!(severity_label(&AssessmentType::Error), "error");
-        assert_eq!(severity_label(&AssessmentType::Warning), "warning");
-        assert_eq!(severity_label(&AssessmentType::Interpretation), "info");
-        assert_eq!(severity_label(&AssessmentType::Pass), "pass");
+    #[test]
+    fn test_relative_spec_paths_require_an_explicit_override() {
+        let report = sample_report();
+        assert!(resolve_spec_path(&report, None).is_none());
+        let explicit = Path::new("tests/fixtures/synthetic/spec.yaml");
+        assert_eq!(
+            resolve_spec_path(&report, Some(explicit)),
+            Some(explicit.to_path_buf())
+        );
     }
 
     #[test]

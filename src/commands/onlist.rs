@@ -1,12 +1,13 @@
-use crate::context::{
-    filter_regions_by_sequence_type, load_onlist, load_resolved_inputs, LoadedInputs, LoadedOnlist,
-};
+use super::localization::LocalizationCounts;
+use crate::context::{filter_regions_by_sequence_type, load_onlist, LoadedInputs, LoadedOnlist};
+#[cfg(test)]
+use crate::measure::find_all_onlist_hits;
+use crate::measure::project_onlist_to_region;
 use crate::report::{
-    input_check_result, top_sequences, write_report, AssessmentType, AtomicResult, Report,
-    ResultBuilder,
+    input_check_result, top_sequences, AssessmentType, AtomicResult, Report, ResultBuilder,
 };
-use crate::scan::{extract_region, run_collector, FastqCollector, FastqRecord};
-use crate::sequence::project_sequence_to_read;
+use crate::scan::{run_collector, FastqCollector, FastqRecord};
+use crate::sequence::{format_signed_offset, reverse_complement_sequence};
 use crate::CommonMetricArgs;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -26,6 +27,7 @@ struct OnlistRegionState {
     exact_onlist_count: usize,
     offlist_count: usize,
     offlist_sequences: HashMap<String, usize>,
+    localization: LocalizationCounts,
 }
 
 #[derive(Debug, Clone)]
@@ -44,25 +46,19 @@ pub(crate) struct OnlistCollector {
 }
 
 pub fn run(args: &OnlistArgs) -> Result<()> {
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
     let mut report = Report::new(
         "onlist",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
     report
         .results
-        .extend(collect_results(&loaded, args.common.n_reads)?);
+        .extend(collect_results(&loaded, args.common.input.n_reads)?);
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }
 
 pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<AtomicResult>> {
@@ -123,17 +119,37 @@ impl OnlistCollector {
     }
 }
 
-impl FastqCollector for OnlistCollector {
-    type Output = Vec<AtomicResult>;
+impl OnlistCollector {
+    pub(crate) fn observe_agreement(&mut self, record: FastqRecord<'_>) -> Result<bool> {
+        self.observe_with_evidence(record, |_, _| {})
+    }
 
-    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
-        let sequence = record.sequence;
+    pub(crate) fn observe_with_evidence(
+        &mut self,
+        record: FastqRecord<'_>,
+        mut visit: impl FnMut(&seqspec::region::RegionCoordinate, &crate::measure::SequenceEvidence),
+    ) -> Result<bool> {
+        let mut all_match = true;
+        let sequence = record.sequence.to_ascii_uppercase();
+        let reverse_complement = reverse_complement_sequence(&sequence);
         for (idx, region) in self.regions.iter().enumerate() {
-            match extract_region(sequence, region) {
+            let evidence = crate::measure::onlist_evidence(
+                &sequence,
+                &reverse_complement,
+                region,
+                &self.loads[idx].loaded_onlist.entries,
+            );
+            all_match &= evidence.matches == Some(true);
+            visit(region, &evidence);
+            self.state[idx].localization.observe(
+                &evidence.expected_hits,
+                &evidence.reverse_complement_hits,
+                region.start,
+            );
+            match evidence.observed {
                 Some(observed) => {
-                    let observed = observed.to_ascii_uppercase();
                     self.state[idx].covered_count += 1;
-                    if self.loads[idx].loaded_onlist.entries.contains(&observed) {
+                    if evidence.matches == Some(true) {
                         self.state[idx].exact_onlist_count += 1;
                     } else {
                         self.state[idx].offlist_count += 1;
@@ -148,7 +164,14 @@ impl FastqCollector for OnlistCollector {
                 }
             }
         }
-        Ok(())
+        Ok(all_match)
+    }
+}
+
+impl FastqCollector for OnlistCollector {
+    type Output = Vec<AtomicResult>;
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        self.observe_agreement(record).map(|_| ())
     }
 
     fn finish(self, sampled_count: usize) -> Vec<AtomicResult> {
@@ -252,6 +275,82 @@ fn build_onlist_result(
         state.offlist_count,
         Some("count"),
     );
+    let offset_id = result.observed_series(
+        "offset_histogram",
+        "Number of sampled reads with an onlist window at each offset relative to the expected region start; a read may contribute at multiple offsets.",
+        state
+            .localization.expected.offset_histogram
+            .iter()
+            .map(|(offset, count)| (format_signed_offset(*offset), *count)),
+        Some("count"),
+    );
+    let read_offset_id = result.observed_series(
+        "read_offset_histogram",
+        "Distribution of each read's closest onlist-window offset relative to the expected region start. Each read contributes at most once; equal-distance ties use the earlier hit.",
+        state
+            .localization.expected.read_offset_histogram
+            .iter()
+            .map(|(offset, count)| (format_signed_offset(*offset), *count)),
+        Some("count"),
+    );
+    let aligned_count = state
+        .localization
+        .expected
+        .read_offset_histogram
+        .get(&0)
+        .copied()
+        .unwrap_or_default();
+    debug_assert_eq!(aligned_count, state.exact_onlist_count);
+    let aligned_fraction_id = result.observed_scalar(
+        "aligned_fraction",
+        "Fraction of sampled reads with an onlist window at the expected region start.",
+        crate::report::fraction_or_none(aligned_count, sampled_count),
+        Some("fraction"),
+    );
+    let displaced_count = state
+        .localization
+        .expected
+        .read_offset_histogram
+        .iter()
+        .filter(|(offset, _)| **offset != 0)
+        .map(|(_, count)| count)
+        .sum::<usize>();
+    let displaced_count_id = result.observed_scalar(
+        "displaced_count",
+        "Number of sampled reads with an onlist window away from the expected region start and no onlist window at the expected start.",
+        displaced_count,
+        Some("count"),
+    );
+    let displaced_fraction_id = result.observed_scalar(
+        "displaced_fraction",
+        "Fraction of sampled reads with an onlist window away from the expected region start and no onlist window at the expected start.",
+        crate::report::fraction_or_none(displaced_count, sampled_count),
+        Some("fraction"),
+    );
+    let absent_count_id = result.observed_scalar(
+        "absent_count",
+        "Number of sampled reads with no onlist sequence anywhere in the read.",
+        state.localization.expected.absent_count,
+        Some("count"),
+    );
+    let absent_fraction_id = result.observed_scalar(
+        "absent_fraction",
+        "Fraction of sampled reads with no onlist sequence anywhere in the read.",
+        crate::report::fraction_or_none(state.localization.expected.absent_count, sampled_count),
+        Some("fraction"),
+    );
+    let multi_hit_count_id = result.observed_scalar(
+        "multi_hit_count",
+        "Number of sampled reads with onlist windows at more than one read position.",
+        state.localization.expected.multi_hit_count,
+        Some("count"),
+    );
+    let multi_hit_fraction_id = result.observed_scalar(
+        "multi_hit_fraction",
+        "Fraction of sampled reads with onlist windows at more than one read position.",
+        crate::report::fraction_or_none(state.localization.expected.multi_hit_count, sampled_count),
+        Some("fraction"),
+    );
     let offlist_sequences_id = result.observed_records(
         "top_offlist_sequences",
         "Most frequent offlist sequences observed for this region.",
@@ -269,6 +368,15 @@ fn build_onlist_result(
         onlist_count_id,
         onlist_fraction_id,
         offlist_count_id,
+        offset_id,
+        read_offset_id,
+        aligned_fraction_id,
+        displaced_count_id,
+        displaced_fraction_id,
+        absent_count_id,
+        absent_fraction_id,
+        multi_hit_count_id,
+        multi_hit_fraction_id,
         offlist_sequences_id,
     ];
 
@@ -306,29 +414,25 @@ fn build_onlist_result(
         );
     }
 
+    state.localization.append_orientation_metrics(&mut result);
     result.build()
-}
-
-fn project_onlist_to_region(
-    mut loaded_onlist: LoadedOnlist,
-    region: &seqspec::region::RegionCoordinate,
-    negative_strand: bool,
-) -> LoadedOnlist {
-    let projected_len = usize::try_from(region.stop - region.start).unwrap_or_default();
-    loaded_onlist.entries = loaded_onlist
-        .entries
-        .into_iter()
-        .filter_map(|entry| project_sequence_to_read(&entry, projected_len, negative_strand))
-        .collect();
-    loaded_onlist
 }
 
 #[cfg(test)]
 mod tests {
-    use super::project_onlist_to_region;
+    use super::{find_all_onlist_hits, project_onlist_to_region};
     use crate::context::LoadedOnlist;
     use seqspec::region::{Region, RegionCoordinate};
     use std::collections::HashSet;
+
+    #[test]
+    fn test_find_all_onlist_hits_returns_each_matching_window() {
+        let entries = HashSet::from(["ACGT".to_string(), "TGCA".to_string()]);
+
+        assert_eq!(find_all_onlist_hits("AACGTACGT", &entries, 4), vec![1, 5]);
+        assert!(find_all_onlist_hits("AC", &entries, 4).is_empty());
+        assert!(find_all_onlist_hits("ACGT", &entries, 0).is_empty());
+    }
 
     #[test]
     fn test_project_onlist_uses_prefix_for_partial_region() {

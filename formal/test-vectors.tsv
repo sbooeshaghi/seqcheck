@@ -1,0 +1,15 @@
+primer_strand_choices	2
+linearized_regions	ACGTT
+reverse_complement	NACGT
+positive_projection	CGTT
+negative_projection	ACGT
+inserted_region_start	10
+deleted_region_start	5
+duplicated_region_start	11
+permuted_total_length	15
+insert_bases	ATTCG
+delete_bases	AT
+chimera	ACTA
+fixed_length_insert	[1, 2, 9, 9, 3, 4]
+removed_suffix_bases	2
+altered_failure_count	20

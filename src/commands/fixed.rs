@@ -1,16 +1,16 @@
-use crate::context::{filter_regions_by_sequence_type, load_resolved_inputs, LoadedInputs};
+use super::localization::LocalizationCounts;
+use crate::context::{filter_regions_by_sequence_type, LoadedInputs};
 use crate::report::{
-    input_check_result, top_sequences, write_report, AssessmentType, AtomicResult, Report,
-    ResultBuilder,
+    input_check_result, top_sequences, AssessmentType, AtomicResult, Report, ResultBuilder,
 };
-use crate::scan::{extract_region, run_collector, FastqCollector, FastqRecord};
+use crate::scan::{run_collector, FastqCollector, FastqRecord};
 use crate::sequence::{
-    complement_sequence, find_all_exact_hits, project_library_sequence,
+    complement_sequence, format_signed_offset, project_library_sequence,
     reverse_complement_sequence, reverse_sequence,
 };
 use crate::CommonMetricArgs;
 use anyhow::{anyhow, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 const TOP_SEQUENCE_LIMIT: usize = 10;
 
@@ -34,9 +34,7 @@ struct FixedRegionState {
     short_read_count: usize,
     exact_match_count: usize,
     orientation_counts: OrientationCounts,
-    offset_histogram: BTreeMap<i64, usize>,
-    absent_count: usize,
-    multi_hit_count: usize,
+    localization: LocalizationCounts,
     mismatches: HashMap<String, usize>,
 }
 
@@ -50,25 +48,19 @@ pub(crate) struct FixedCollector {
 }
 
 pub fn run(args: &FixedArgs) -> Result<()> {
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
     let mut report = Report::new(
         "fixed",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
     report
         .results
-        .extend(collect_results(&loaded, args.common.n_reads)?);
+        .extend(collect_results(&loaded, args.common.input.n_reads)?);
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }
 
 pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<AtomicResult>> {
@@ -111,28 +103,30 @@ impl FixedCollector {
     }
 }
 
-impl FastqCollector for FixedCollector {
-    type Output = Vec<AtomicResult>;
+impl FixedCollector {
+    pub(crate) fn observe_agreement(&mut self, record: FastqRecord<'_>) -> Result<bool> {
+        self.observe_with_evidence(record, |_, _| {})
+    }
 
-    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+    pub(crate) fn observe_with_evidence(
+        &mut self,
+        record: FastqRecord<'_>,
+        mut visit: impl FnMut(&seqspec::region::RegionCoordinate, &crate::measure::SequenceEvidence),
+    ) -> Result<bool> {
+        let mut all_match = true;
         let sequence = record.sequence.to_ascii_uppercase();
         for (idx, region) in self.fixed_regions.iter().enumerate() {
             let expected = &self.expected_sequences[idx];
             let primary_expected = expected.primary(self.negative_strand);
-            let hits = find_all_exact_hits(&sequence, primary_expected);
-            if hits.is_empty() {
-                self.state[idx].absent_count += 1;
-            } else {
-                if hits.len() > 1 {
-                    self.state[idx].multi_hit_count += 1;
-                }
-                for hit in hits {
-                    let offset = i64::try_from(hit).unwrap_or_default() - region.start;
-                    *self.state[idx].offset_histogram.entry(offset).or_insert(0) += 1;
-                }
-            }
-
-            match extract_region(&sequence, region) {
+            let evidence = crate::measure::fixed_evidence(&sequence, region, primary_expected);
+            visit(region, &evidence);
+            all_match &= evidence.matches == Some(true);
+            self.state[idx].localization.observe(
+                &evidence.expected_hits,
+                &evidence.reverse_complement_hits,
+                region.start,
+            );
+            match evidence.observed {
                 Some(observed) => {
                     self.state[idx].covered_count += 1;
                     update_orientation_counts(
@@ -141,7 +135,7 @@ impl FastqCollector for FixedCollector {
                         expected,
                     );
 
-                    if observed == *primary_expected {
+                    if evidence.matches == Some(true) {
                         self.state[idx].exact_match_count += 1;
                     } else {
                         *self.state[idx].mismatches.entry(observed).or_insert(0) += 1;
@@ -152,7 +146,14 @@ impl FastqCollector for FixedCollector {
                 }
             }
         }
-        Ok(())
+        Ok(all_match)
+    }
+}
+
+impl FastqCollector for FixedCollector {
+    type Output = Vec<AtomicResult>;
+    fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        self.observe_agreement(record).map(|_| ())
     }
 
     fn finish(self, sampled_count: usize) -> Vec<AtomicResult> {
@@ -253,7 +254,7 @@ fn build_fixed_region_result(
     );
     let orientation_id = result.observed_records(
         "orientation_counts",
-        "Counts of exact motif matches under each orientation transform.",
+        "Counts of exact motif matches at the declared coordinates under each library-sequence transform. Transforms may coincide and counts are not mutually exclusive.",
         vec![
             serde_json::json!({ "orientation": "forward", "count": state.orientation_counts.forward }),
             serde_json::json!({ "orientation": "reverse", "count": state.orientation_counts.reverse }),
@@ -265,21 +266,72 @@ fn build_fixed_region_result(
         "offset_histogram",
         "Distribution of exact-hit offsets relative to the expected region start.",
         state
+            .localization
+            .expected
             .offset_histogram
             .iter()
-            .map(|(offset, count)| (format_offset(*offset), *count)),
+            .map(|(offset, count)| (format_signed_offset(*offset), *count)),
         Some("count"),
+    );
+    let read_offset_id = result.observed_series(
+        "read_offset_histogram",
+        "Distribution of each read's closest exact-hit offset relative to the expected region start. Each read contributes at most once; equal-distance ties use the earlier hit.",
+        state
+            .localization.expected.read_offset_histogram
+            .iter()
+            .map(|(offset, count)| (format_signed_offset(*offset), *count)),
+        Some("count"),
+    );
+    let aligned_count = state
+        .localization
+        .expected
+        .read_offset_histogram
+        .get(&0)
+        .copied()
+        .unwrap_or_default();
+    debug_assert_eq!(aligned_count, state.exact_match_count);
+    let aligned_fraction_id = result.observed_scalar(
+        "aligned_fraction",
+        "Fraction of sampled reads with an exact primary-orientation motif hit at the expected region start.",
+        crate::report::fraction_or_none(aligned_count, sampled_count),
+        Some("fraction"),
+    );
+    let displaced_count = state
+        .localization
+        .expected
+        .read_offset_histogram
+        .iter()
+        .filter(|(offset, _)| **offset != 0)
+        .map(|(_, count)| count)
+        .sum::<usize>();
+    let displaced_count_id = result.observed_scalar(
+        "displaced_count",
+        "Number of sampled reads with an exact primary-orientation motif hit away from the expected region start and no hit at the expected start.",
+        displaced_count,
+        Some("count"),
+    );
+    let displaced_fraction_id = result.observed_scalar(
+        "displaced_fraction",
+        "Fraction of sampled reads with an exact primary-orientation motif hit away from the expected region start and no hit at the expected start.",
+        crate::report::fraction_or_none(displaced_count, sampled_count),
+        Some("fraction"),
     );
     let absent_id = result.observed_scalar(
         "absent_count",
         "Number of sampled reads with no exact primary-orientation motif hit anywhere in the read.",
-        state.absent_count,
+        state.localization.expected.absent_count,
         Some("count"),
+    );
+    let absent_fraction_id = result.observed_scalar(
+        "absent_fraction",
+        "Fraction of sampled reads with no exact primary-orientation motif hit anywhere in the read.",
+        crate::report::fraction_or_none(state.localization.expected.absent_count, sampled_count),
+        Some("fraction"),
     );
     let multi_hit_id = result.observed_scalar(
         "multi_hit_count",
         "Number of sampled reads with more than one exact motif hit in the read.",
-        state.multi_hit_count,
+        state.localization.expected.multi_hit_count,
         Some("count"),
     );
     let top_mismatches_id = result.observed_records(
@@ -352,12 +404,18 @@ fn build_fixed_region_result(
             exact_fraction_id,
             orientation_id,
             offset_id,
+            read_offset_id,
+            aligned_fraction_id,
+            displaced_count_id,
+            displaced_fraction_id,
             absent_id,
+            absent_fraction_id,
             multi_hit_id,
             top_mismatches_id,
         ],
     );
 
+    state.localization.append_orientation_metrics(&mut result);
     result.build()
 }
 
@@ -412,13 +470,5 @@ fn update_orientation_counts(
     }
     if observed == expected.reverse_complement {
         counts.reverse_complement += 1;
-    }
-}
-
-fn format_offset(offset: i64) -> String {
-    if offset >= 0 {
-        format!("+{}", offset)
-    } else {
-        offset.to_string()
     }
 }

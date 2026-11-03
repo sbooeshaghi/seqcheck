@@ -1,5 +1,5 @@
-use crate::context::{filter_regions_by_id, load_resolved_inputs};
-use crate::report::{input_check_result, write_report, AssessmentType, Report, ResultBuilder};
+use crate::context::filter_regions_by_id;
+use crate::report::{input_check_result, AssessmentType, Report, ResultBuilder};
 use crate::scan::{extract_region, scan_fastq};
 use crate::CommonMetricArgs;
 use anyhow::Result;
@@ -27,13 +27,7 @@ struct CutState {
 }
 
 pub fn run(args: &CutArgs) -> Result<()> {
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
     let crate::context::LoadedInputs {
         input_check,
         inputs,
@@ -41,9 +35,9 @@ pub fn run(args: &CutArgs) -> Result<()> {
     } = loaded;
     let mut report = Report::new(
         "cut",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&input_check));
 
@@ -54,7 +48,7 @@ pub fn run(args: &CutArgs) -> Result<()> {
 
         let (state, sampled_count) = scan_fastq(
             &input,
-            args.common.n_reads,
+            args.common.input.n_reads,
             CutState::default(),
             |state, record| {
                 match extract_region(record.sequence, &target) {
@@ -145,5 +139,5 @@ pub fn run(args: &CutArgs) -> Result<()> {
         report.results.push(result.build());
     }
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }

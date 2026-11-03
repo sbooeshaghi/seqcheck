@@ -1,7 +1,5 @@
-use crate::context::{load_resolved_inputs, LoadedInputs};
-use crate::report::{
-    input_check_result, write_report, AssessmentType, AtomicResult, Report, ResultBuilder,
-};
+use crate::context::LoadedInputs;
+use crate::report::{input_check_result, AssessmentType, AtomicResult, Report, ResultBuilder};
 use crate::scan::{run_collector, FastqCollector, FastqRecord};
 use crate::sequence::{find_all_exact_hits, is_concrete_dna, reverse_complement_sequence};
 use crate::CommonMetricArgs;
@@ -46,25 +44,19 @@ pub(crate) struct PrimerCollector {
 }
 
 pub fn run(args: &PrimerArgs) -> Result<()> {
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
     let mut report = Report::new(
         "primer",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
     report
         .results
-        .extend(collect_results(&loaded, args.common.n_reads)?);
+        .extend(collect_results(&loaded, args.common.input.n_reads)?);
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }
 
 pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<AtomicResult>> {

@@ -1,7 +1,6 @@
 use crate::auth::RemoteAccess;
 use crate::sequence::is_concrete_dna;
 use anyhow::{anyhow, bail, Context, Result};
-use flate2::read::GzDecoder;
 use seqspec::assay::Assay;
 use seqspec::file::File;
 use seqspec::models::region_type::RegionTypeValue;
@@ -10,7 +9,7 @@ use seqspec::read::Read;
 use seqspec::region::{Region, RegionCoordinate};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufRead, BufReader, Read as IoRead};
+use std::io::Read as IoRead;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,20 +50,33 @@ pub struct MatchedInput {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct InputCheck {
+    pub sampling: Vec<crate::sampling::SamplingSummary>,
     pub expected_files: Vec<ExpectedFile>,
     pub supplied_inputs: Vec<String>,
     pub matched_inputs: Vec<MatchedInput>,
     pub missing_expected_files: Vec<ExpectedFile>,
+    pub indeterminate_regions: BTreeMap<String, Vec<IndeterminateRegion>>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct IndeterminateRegion {
+    pub region_id: String,
+    pub start_min: i64,
+    pub start_max: i64,
+    pub stop_min: i64,
+    pub stop_max: i64,
 }
 
 #[derive(Debug, Clone)]
 pub struct ResolvedInput {
+    pub sample: Option<std::sync::Arc<crate::sampling::ReadSample>>,
     pub input_source: String,
     pub input_path: PathBuf,
     pub read: Read,
     pub matched_file: Option<File>,
     pub matched_by: String,
     pub coordinates: Vec<RegionCoordinate>,
+    pub indeterminate_regions: Vec<IndeterminateRegion>,
     pub primer_region: Region,
     pub spec_base: Option<PathBuf>,
     pub remote_access: RemoteAccess,
@@ -220,7 +232,14 @@ pub fn load_resolved_inputs(
     let input_check = build_input_check(expected_files, fastqs, &inputs);
 
     Ok(LoadedInputs {
-        spec_source: spec_source.to_string(),
+        spec_source: if seqspec::utils::is_remote_source(spec_source) {
+            spec_source.to_string()
+        } else {
+            std::env::current_dir()?
+                .join(spec_source)
+                .display()
+                .to_string()
+        },
         spec,
         input_check,
         inputs,
@@ -232,6 +251,16 @@ pub fn filter_regions_by_id(
     input: &ResolvedInput,
     region_id: &str,
 ) -> Result<Vec<RegionCoordinate>> {
+    if input
+        .indeterminate_regions
+        .iter()
+        .any(|region| region.region_id == region_id)
+    {
+        bail!(
+            "region '{}' has indeterminate coordinates on read '{}'; variable-length regions prevent exact extraction",
+            region_id, input.read.read_id
+        );
+    }
     let filtered: Vec<RegionCoordinate> = input
         .coordinates
         .iter()
@@ -275,11 +304,8 @@ pub fn load_onlist(
     let source = onlist_source(spec_base, onlist)?;
 
     let entries = match onlist.urltype.as_str() {
-        "local" => {
-            let lines = seqspec::utils::read_local_list(Path::new(&source))
-                .map_err(|err| anyhow!("failed to read onlist '{}': {}", source, err))?;
-            normalize_onlist_text(region, &lines.join("\n"))?
-        }
+        "local" => read_onlist_entries(std::fs::File::open(&source)?, region)
+            .with_context(|| format!("failed to read onlist '{}'", source))?,
         "http" | "https" | "ftp" => read_remote_onlist_entries(remote_access, region, &source)
             .with_context(|| format!("failed to stream remote onlist '{}'", source))?,
         other => bail!(
@@ -318,33 +344,71 @@ fn resolve_input(
     let (_, regions) =
         seqspec::utils::map_read_id_to_regions(spec, modality, &candidate.read.read_id)
             .map_err(|err| anyhow!("failed to map read '{}': {}", candidate.read.read_id, err))?;
-    let coordinates = seqspec::utils::itx_read(
-        seqspec::utils::project_regions_to_coordinates(regions),
-        0,
-        candidate.read.max_len,
-    );
+    let (coordinates, indeterminate_regions) =
+        project_exact_regions(regions, candidate.read.max_len)?;
 
     Ok(ResolvedInput {
+        sample: None,
         input_source: input_source.to_string(),
         input_path,
         read: candidate.read,
         matched_file: candidate.matched_file,
         matched_by: candidate.matched_by.to_string(),
         coordinates,
+        indeterminate_regions,
         primer_region,
         spec_base: spec_base.map(Path::to_path_buf),
         remote_access: remote_access.clone(),
     })
 }
 
-fn input_source_basename(input_source: &str) -> Result<String> {
+// A maximum-length drawing is not an exact extraction window. Keep only
+// intervals whose endpoints are unchanged across all declared region lengths.
+fn project_exact_regions(
+    regions: Vec<Region>,
+    read_length: i64,
+) -> Result<(Vec<RegionCoordinate>, Vec<IndeterminateRegion>)> {
+    let (mut start_min, mut start_max) = (0i64, 0i64);
+    let mut exact = Vec::new();
+    let mut indeterminate = Vec::new();
+    for region in regions {
+        if start_min >= read_length {
+            break;
+        }
+        let stop_min = start_min
+            .checked_add(region.min_len)
+            .context("region coordinate overflow")?;
+        let stop_max = start_max
+            .checked_add(region.max_len)
+            .context("region coordinate overflow")?;
+        if region.max_len > 0 {
+            if start_min == start_max && stop_min.min(read_length) == stop_max.min(read_length) {
+                exact.push(RegionCoordinate::new(
+                    region,
+                    start_min,
+                    stop_max.min(read_length),
+                ));
+            } else {
+                indeterminate.push(IndeterminateRegion {
+                    region_id: region.region_id,
+                    start_min,
+                    start_max: start_max.min(read_length),
+                    stop_min: stop_min.min(read_length),
+                    stop_max: stop_max.min(read_length),
+                });
+            }
+        }
+        start_min = stop_min;
+        start_max = stop_max;
+    }
+    Ok((exact, indeterminate))
+}
+
+pub(crate) fn input_source_basename(input_source: &str) -> Result<String> {
     if seqspec::utils::is_remote_source(input_source) {
         let trimmed = input_source
-            .split_once('?')
-            .map(|(head, _)| head)
-            .unwrap_or(input_source)
-            .split_once('#')
-            .map(|(head, _)| head)
+            .split(['?', '#'])
+            .next()
             .unwrap_or(input_source);
         let basename = trimmed.rsplit('/').next().unwrap_or_default().to_string();
         if basename.is_empty() {
@@ -386,10 +450,7 @@ fn resolve_candidate(spec: &Assay, modality: &str, basename: &str) -> Result<Can
                     matched_by: "filename",
                 });
             }
-            let url_basename = Path::new(&file.url)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
+            let url_basename = input_source_basename(&file.url).unwrap_or_default();
             if !url_basename.is_empty() && url_basename == basename {
                 candidates.push(Candidate {
                     rank: 2,
@@ -413,13 +474,14 @@ fn resolve_candidate(spec: &Assay, modality: &str, basename: &str) -> Result<Can
     let normalized_basename = normalize_fastq_name(basename);
     for read in spec.get_seqspec(modality) {
         for file in &read.files {
-            let url_basename = Path::new(&file.url)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            if [file.file_id.as_str(), file.filename.as_str(), url_basename]
-                .iter()
-                .any(|value| normalize_fastq_name(value) == normalized_basename)
+            let url_basename = input_source_basename(&file.url).unwrap_or_default();
+            if [
+                file.file_id.as_str(),
+                file.filename.as_str(),
+                url_basename.as_str(),
+            ]
+            .iter()
+            .any(|value| normalize_fastq_name(value) == normalized_basename)
             {
                 candidates.push(Candidate {
                     rank: 4,
@@ -454,13 +516,18 @@ fn resolve_candidate(spec: &Assay, modality: &str, basename: &str) -> Result<Can
     };
 
     if let Some(conflict) = candidates.iter().skip(1).find(|candidate| {
-        candidate.rank == best.rank && candidate.read.read_id != best.read.read_id
+        candidate.rank == best.rank
+            && (candidate.read.read_id != best.read.read_id
+                || candidate.matched_file.as_ref().map(|file| &file.file_id)
+                    != best.matched_file.as_ref().map(|file| &file.file_id))
     }) {
         bail!(
-            "FASTQ '{}' matched multiple reads at the same priority: '{}' and '{}'",
+            "FASTQ '{}' matched multiple read/file mappings at the same priority: '{}'/{} and '{}'/{}",
             basename,
             best.read.read_id,
-            conflict.read.read_id
+            best.matched_file.as_ref().map(|file| file.file_id.as_str()).unwrap_or("<read>"),
+            conflict.read.read_id,
+            conflict.matched_file.as_ref().map(|file| file.file_id.as_str()).unwrap_or("<read>")
         );
     }
 
@@ -519,11 +586,7 @@ fn expected_files_for_modality(spec: &Assay, modality: &str) -> Result<Vec<Expec
                 read_id: read.read_id.clone(),
                 file_id: file.file_id,
                 filename: file.filename.clone(),
-                url_basename: Path::new(&file.url)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default()
-                    .to_string(),
+                url_basename: input_source_basename(&file.url).unwrap_or_default(),
             })
         })
         .collect())
@@ -563,10 +626,21 @@ fn build_input_check(
         .collect();
 
     InputCheck {
+        sampling: Vec::new(),
         expected_files,
         supplied_inputs: fastqs.to_vec(),
         matched_inputs,
         missing_expected_files,
+        indeterminate_regions: inputs
+            .iter()
+            .filter(|input| !input.indeterminate_regions.is_empty())
+            .map(|input| {
+                (
+                    input.read.read_id.clone(),
+                    input.indeterminate_regions.clone(),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -613,30 +687,28 @@ fn resolve_primer_region(spec: &Assay, modality: &str, read: &Read) -> Result<Re
         })
 }
 
-fn normalize_onlist_reader<R>(reader: R) -> Result<HashSet<String>>
-where
-    R: IoRead,
-{
-    let mut entries = HashSet::new();
-    for line in BufReader::new(reader).lines() {
-        let token = line?
-            .split('\t')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_uppercase();
-        if !token.is_empty() {
-            entries.insert(token);
-        }
-    }
-    Ok(entries)
-}
-
 fn normalize_onlist_text(region: &Region, text: &str) -> Result<HashSet<String>> {
     if let Some(entries) = try_parse_delimited_onlist(region, text)? {
         return Ok(entries);
     }
-    normalize_onlist_reader(std::io::Cursor::new(text))
+    let mut entries = HashSet::new();
+    for value in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        if !field_matches_region(value, region) {
+            bail!(
+                "invalid onlist sequence '{}' for region '{}': expected A/C/G/T and length {}..={}",
+                value,
+                region.region_id,
+                region.min_len,
+                region.max_len
+            );
+        }
+        entries.insert(value.to_ascii_uppercase());
+    }
+    Ok(entries)
 }
 
 fn try_parse_delimited_onlist(region: &Region, text: &str) -> Result<Option<HashSet<String>>> {
@@ -678,6 +750,17 @@ fn try_parse_delimited_onlist(region: &Region, text: &str) -> Result<Option<Hash
         return Ok(None);
     }
 
+    for line in &candidate_lines {
+        for field in line.split(delimiter).map(str::trim) {
+            if field.contains('"')
+                && !(field.starts_with('"')
+                    && field.ends_with('"')
+                    && field.bytes().filter(|b| *b == b'"').count() == 2)
+            {
+                bail!("quoted delimiters and escaped quotes are not supported in onlist tables; provide a plain sequence column");
+            }
+        }
+    }
     let rows = candidate_lines
         .iter()
         .map(|line| {
@@ -690,7 +773,10 @@ fn try_parse_delimited_onlist(region: &Region, text: &str) -> Result<Option<Hash
     let header = has_header.then(|| rows[0].clone());
     let data_rows = if has_header { &rows[1..] } else { &rows[..] };
     if data_rows.is_empty() {
-        return Ok(None);
+        bail!(
+            "onlist table for region '{}' has no data rows",
+            region.region_id
+        );
     }
 
     let mut column_match_counts = vec![0usize; best_width];
@@ -708,7 +794,10 @@ fn try_parse_delimited_onlist(region: &Region, text: &str) -> Result<Option<Hash
         .filter_map(|(idx, count)| if *count > 0 { Some(idx) } else { None })
         .collect::<Vec<_>>();
     if candidate_columns.is_empty() {
-        return Ok(None);
+        bail!(
+            "onlist table for region '{}' has no valid sequence column",
+            region.region_id
+        );
     }
 
     let selected_columns = select_onlist_columns(region, header.as_deref(), &column_match_counts);
@@ -717,15 +806,21 @@ fn try_parse_delimited_onlist(region: &Region, text: &str) -> Result<Option<Hash
     } else {
         selected_columns
     };
+    if selected_columns.len() != 1 {
+        bail!(
+            "onlist for region '{}' has multiple candidate sequence columns; provide a resource with one unambiguous sequence column",
+            region.region_id
+        );
+    }
 
     let mut entries = HashSet::new();
-    for row in data_rows {
+    for (row_number, row) in data_rows.iter().enumerate() {
         for idx in &selected_columns {
-            if let Some(value) = row.get(*idx) {
-                if field_matches_region(value, region) {
-                    entries.insert(value.to_ascii_uppercase());
-                }
+            let value = row.get(*idx).map(String::as_str).unwrap_or("");
+            if !field_matches_region(value, region) {
+                bail!("invalid onlist sequence '{}' for region '{}' in data row {}: expected A/C/G/T and length {}..={}", value, region.region_id, row_number + 1, region.min_len, region.max_len);
             }
+            entries.insert(value.to_ascii_uppercase());
         }
     }
 
@@ -747,13 +842,16 @@ fn field_matches_region(value: &str, region: &Region) -> bool {
     let len = value.len();
     let min_len = usize::try_from(region.min_len).unwrap_or_default();
     let max_len = usize::try_from(region.max_len).unwrap_or_default();
-    if max_len == 0 {
-        return len > 0;
-    }
     len >= min_len && len <= max_len
 }
 
 fn detect_header(region: &Region, rows: &[Vec<String>]) -> bool {
+    if rows
+        .first()
+        .is_some_and(|row| row.iter().any(|value| is_concrete_dna(value)))
+    {
+        return false;
+    }
     if rows.len() < 2 {
         return false;
     }
@@ -761,6 +859,13 @@ fn detect_header(region: &Region, rows: &[Vec<String>]) -> bool {
         .iter()
         .filter(|value| field_matches_region(value, region))
         .count();
+    let recognizable_header = rows[0].iter().any(|value| {
+        region_header_score(region, value) > 0
+            || matches!(
+                value.to_ascii_lowercase().as_str(),
+                "id" | "name" | "sequence" | "index"
+            )
+    });
     let subsequent_matches = rows[1..]
         .iter()
         .take(5)
@@ -771,7 +876,7 @@ fn detect_header(region: &Region, rows: &[Vec<String>]) -> bool {
         })
         .sum::<usize>();
 
-    first_matches == 0 && subsequent_matches > 0
+    first_matches == 0 && recognizable_header && subsequent_matches > 0
 }
 
 fn select_onlist_columns(
@@ -791,36 +896,22 @@ fn select_onlist_columns(
     if let Some(header) = header {
         let mut best_score = i32::MIN;
         let mut best_columns = Vec::new();
-        for idx in &candidate_columns {
-            let score =
-                region_header_score(region, header.get(*idx).map(|s| s.as_str()).unwrap_or(""))
-                    * 1000
-                    + i32::try_from(column_match_counts[*idx]).unwrap_or_default();
+        for (idx, name) in header.iter().enumerate() {
+            let score = region_header_score(region, name);
             if score > best_score {
                 best_score = score;
                 best_columns.clear();
-                best_columns.push(*idx);
+                best_columns.push(idx);
             } else if score == best_score {
-                best_columns.push(*idx);
+                best_columns.push(idx);
             }
         }
-        if best_score
-            > i32::try_from(column_match_counts[*candidate_columns.first().unwrap()])
-                .unwrap_or_default()
-        {
+        if best_score > 0 {
             return best_columns;
         }
     }
 
-    let max_matches = candidate_columns
-        .iter()
-        .map(|idx| column_match_counts[*idx])
-        .max()
-        .unwrap_or_default();
     candidate_columns
-        .into_iter()
-        .filter(|idx| column_match_counts[*idx] == max_matches)
-        .collect()
 }
 
 fn region_header_score(region: &Region, header: &str) -> i32 {
@@ -849,7 +940,7 @@ fn region_header_score(region: &Region, header: &str) -> i32 {
             score -= 8;
         }
     }
-    if region.region_type.is_cell_barcode() {
+    if region.region_type.is_cell_or_nucleus_barcode() {
         if header.contains("barcode") {
             score += 8;
         }
@@ -894,47 +985,13 @@ fn read_remote_onlist_entries(
     region: &Region,
     url: &str,
 ) -> Result<HashSet<String>> {
-    remote_access.with_reader(url, |mut reader| {
-        let mut data = Vec::new();
-        reader.read_to_end(&mut data)?;
-        let text = if source_is_gzip(url) {
-            let mut decoder = GzDecoder::new(&data[..]);
-            let mut text = String::new();
-            decoder.read_to_string(&mut text)?;
-            text
-        } else {
-            String::from_utf8(data)?
-        };
-        normalize_onlist_text(region, &text)
-    })
+    remote_access.with_reader(url, |reader| read_onlist_entries(reader, region))
 }
 
-fn source_is_gzip(source: &str) -> bool {
-    source
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(source)
-        .ends_with(".gz")
-}
-
-#[cfg(test)]
-fn normalize_onlist_tokens(lines: Vec<String>) -> HashSet<String> {
-    lines
-        .into_iter()
-        .filter_map(|line| {
-            let token = line
-                .split('\t')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if token.is_empty() {
-                None
-            } else {
-                Some(token)
-            }
-        })
-        .collect()
+fn read_onlist_entries(reader: impl IoRead, region: &Region) -> Result<HashSet<String>> {
+    let mut text = String::new();
+    crate::input::decompress(reader)?.read_to_string(&mut text)?;
+    normalize_onlist_text(region, &text)
 }
 
 #[cfg(test)]
@@ -1068,6 +1125,18 @@ mod tests {
     }
 
     #[test]
+    fn test_same_read_file_ambiguity_is_not_resolved_by_order() {
+        let mut spec = sample_assay();
+        spec.sequence_spec[0].files = vec![
+            sample_file("lane1", "shared.fastq", "one.fastq"),
+            sample_file("lane2", "shared.fastq", "two.fastq"),
+        ];
+        assert!(resolve_candidate(&spec, "rna", "shared.fastq").is_err());
+        spec.sequence_spec[0].files.reverse();
+        assert!(resolve_candidate(&spec, "rna", "shared.fastq").is_err());
+    }
+
+    #[test]
     fn test_resolve_candidate_matches_by_read_id() {
         let candidate = resolve_candidate(&sample_assay(), "rna", "rna_R1").unwrap();
         assert_eq!(candidate.read.read_id, "rna_R1");
@@ -1144,17 +1213,26 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_onlist_reader_matches_line_tokenizer() {
-        let text = "AAAA\t1\nCCCC\t2\n\nGGGG\n";
-        let observed = normalize_onlist_reader(text.as_bytes()).unwrap();
-        let expected = normalize_onlist_tokens(vec![
-            "AAAA\t1".to_string(),
-            "CCCC\t2".to_string(),
-            String::new(),
-            "GGGG".to_string(),
-        ]);
-
-        assert_eq!(observed, expected);
+    fn test_onlists_do_not_silently_filter_invalid_rows_or_union_columns() {
+        let barcode = primer_region(&sample_assay(), "barcode");
+        for text in [
+            "ACGTA\n",
+            "ACGTA\t1\n",
+            "ACGT\nACGTA\n",
+            "ACGT\t1\nACGTA\t2\n",
+            "ACGT\tTGCA\n",
+            "id,barcode\na,ACGT\nb,ACGTA\n",
+            "barcode,barcode\nACGTA,ACGT\n",
+            "barcode,other\nACGTA,ACGT\n",
+            "ACGN\t1\nACGT\t2\n",
+            "id,barcode\n\"a,b\",ACGT\n",
+        ] {
+            assert!(normalize_onlist_text(&barcode, text).is_err(), "{text}");
+        }
+        assert_eq!(
+            normalize_onlist_text(&barcode, "# comment\nacgt\n\nTGCA\n").unwrap(),
+            HashSet::from(["ACGT".into(), "TGCA".into()])
+        );
     }
 
     #[test]
@@ -1284,7 +1362,9 @@ mod tests {
         encoder.write_all(b"AAAA\t1\nCCCC\t2\n").unwrap();
         let compressed = encoder.finish().unwrap();
 
-        let observed = normalize_onlist_reader(GzDecoder::new(&compressed[..])).unwrap();
+        let observed =
+            read_onlist_entries(&compressed[..], &primer_region(&sample_assay(), "barcode"))
+                .unwrap();
 
         assert!(observed.contains("AAAA"));
         assert!(observed.contains("CCCC"));
@@ -1292,16 +1372,27 @@ mod tests {
     }
 
     #[test]
-    fn test_gzip_source_detection_ignores_query_and_fragment() {
-        assert!(source_is_gzip(
-            "https://example.org/barcodes.txt.gz?token=abc"
-        ));
-        assert!(source_is_gzip(
-            "https://example.org/barcodes.txt.gz#download"
-        ));
-        assert!(!source_is_gzip(
-            "https://example.org/barcodes.txt?name=list.gz"
-        ));
+    fn test_url_basenames_ignore_query_and_fragment() {
+        for suffix in ["?token=abc", "#download", "?token=abc#download"] {
+            assert_eq!(
+                input_source_basename(&format!("https://example.org/R1.fastq.gz{suffix}")).unwrap(),
+                "R1.fastq.gz"
+            );
+        }
+        let mut spec = sample_assay();
+        spec.sequence_spec[0].files[0].file_id = "id".into();
+        spec.sequence_spec[0].files[0].filename = "name".into();
+        spec.sequence_spec[0].files[0].url = "https://example.org/R1.fastq.gz?token=abc".into();
+        assert_eq!(
+            resolve_candidate(&spec, "rna", "R1.fastq.gz")
+                .unwrap()
+                .matched_by,
+            "url_basename"
+        );
+        assert_eq!(
+            expected_files_for_modality(&spec, "rna").unwrap()[0].url_basename,
+            "R1.fastq.gz"
+        );
     }
 
     #[test]
@@ -1342,6 +1433,51 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
     }
 
     #[test]
+    fn technical_index_and_nucleus_roles_select_onlist_columns() {
+        let table = "id,index(i7),index2_workflow_a(i5)\nrow,ACGT,TGCA\n";
+        for (terms, expected) in [
+            (vec!["RGN:technical:index7"], "ACGT"),
+            (
+                vec!["RGN:partition:library", "RGN:technical:index7"],
+                "ACGT",
+            ),
+            (
+                vec!["RGN:partition:library", "RGN:technical:index5"],
+                "TGCA",
+            ),
+        ] {
+            let region = Region::new_with_region_type_value(
+                "x".into(),
+                RegionTypeValue::from(terms.into_iter().map(String::from).collect::<Vec<_>>()),
+                "x".into(),
+                "onlist".into(),
+                String::new(),
+                4,
+                4,
+                None,
+                vec![],
+            );
+            let observed = normalize_onlist_text(&region, table).unwrap();
+            assert_eq!(observed.len(), 1);
+            assert!(observed.contains(expected));
+        }
+        let region = Region::new_with_region_type_value(
+            "x".into(),
+            RegionTypeValue::from("RGN:partition:nucleus"),
+            "x".into(),
+            "onlist".into(),
+            String::new(),
+            4,
+            4,
+            None,
+            vec![],
+        );
+        let observed = normalize_onlist_text(&region, "barcode,other\nACGT,TGCA\n").unwrap();
+        assert_eq!(observed.len(), 1);
+        assert!(observed.contains("ACGT"));
+    }
+
+    #[test]
     fn test_region_header_score_uses_ontology_semantics() {
         let cell_barcode = Region::new_with_region_type_value(
             "cell_id".to_string(),
@@ -1374,7 +1510,7 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
     }
 
     #[test]
-    fn test_normalize_onlist_text_parses_illumina_dual_index_csv_for_index5() {
+    fn test_onlist_rejects_ambiguous_index5_workflows() {
         let region = Region::new(
             "idx5".to_string(),
             "index5".to_string(),
@@ -1400,20 +1536,20 @@ index_name,index(i7),index2_workflow_a(i5),index2_workflow_b(i5)\n\
 SI-A1,CCTGTCAGGG,AGTGTTACCT,AGGTAACACT\n\
 SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
 
-        let observed = normalize_onlist_text(&region, text).unwrap();
-
-        assert!(observed.contains("AGTGTTACCT"));
-        assert!(observed.contains("AGGTAACACT"));
-        assert!(observed.contains("GCCAACCCTG"));
-        assert!(observed.contains("CAGGGTTGGC"));
-        assert_eq!(observed.len(), 4);
+        assert!(normalize_onlist_text(&region, text)
+            .unwrap_err()
+            .to_string()
+            .contains("multiple candidate sequence columns"));
     }
 
     #[test]
     fn test_read_remote_onlist_entries_streams_gzip_over_http() {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(b"AAAA\t1\nCCCC\t2\n").unwrap();
-        let body = encoder.finish().unwrap();
+        encoder.write_all(b"AAAA\t1\n").unwrap();
+        let mut body = encoder.finish().unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"CCCC\t2\n").unwrap();
+        body.extend(encoder.finish().unwrap());
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1444,7 +1580,7 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
         let observed = read_remote_onlist_entries(
             &access,
             &region,
-            &format!("http://{}/barcodes.txt.gz", addr),
+            &format!("http://{}/barcodes.txt?download=1", addr),
         )
         .unwrap();
 
@@ -1518,12 +1654,14 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
             8,
         );
         let input = ResolvedInput {
+            sample: None,
             input_source: "R1.fastq.gz".to_string(),
             input_path: PathBuf::from("R1.fastq.gz"),
             read: assay.get_read("rna_R1").unwrap(),
             matched_file: None,
             matched_by: "read_id".to_string(),
             coordinates,
+            indeterminate_regions: Vec::new(),
             primer_region: primer_region(&assay, "primer"),
             spec_base: Some(spec_base),
             remote_access: RemoteAccess::anonymous(),

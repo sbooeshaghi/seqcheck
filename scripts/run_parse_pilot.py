@@ -26,10 +26,13 @@ except ModuleNotFoundError:
 
 
 SCHEMA_VERSION = "0.2.0"
-RUNNER_VERSION = "0.2.0"
+RUNNER_VERSION = "0.5.0"
 READ_ID = "IGVFFI7151YPCC"
 MODALITY = "rna"
 SEED = 401
+EVENT_FRACTIONS = (0.0001, 0.001, 0.01, 0.05, 0.1, 0.2)
+BOUNDARY_SHIFTS = (1, 2, 3, 4)
+INSERTION_LENGTH_FRACTIONS = (0.1, 0.2)
 READ_SPANS = {
     "umi": (0, 10),
     "barcode-3": (10, 18),
@@ -37,6 +40,14 @@ READ_SPANS = {
     "barcode-2": (48, 56),
     "linker-1": (56, 78),
     "barcode-1": (78, 86),
+}
+REGION_QUALITY_PHRED = {
+    "umi": 35,
+    "barcode-3": 30,
+    "linker-2": 10,
+    "barcode-2": 25,
+    "linker-1": 15,
+    "barcode-1": 20,
 }
 FIXED_REGION_IDS = ("linker-2", "linker-1")
 ONLIST_REGION_IDS = ("barcode-3", "barcode-2", "barcode-1")
@@ -513,7 +524,39 @@ def materialize_conditions(
             targets=[],
         )
     ]
-    for fraction in (0.01, 0.1):
+    fixed_start, fixed_stop = READ_SPANS["linker-1"]
+    fixed_sequence = perturb.concrete_dna(
+        perturb.find_region(spec, "linker-1").get("sequence"),
+        "linker-1",
+    )
+    indel_start, indel_stop = READ_SPANS["linker-2"]
+    indel_sequence = perturb.concrete_dna(
+        perturb.find_region(spec, "linker-2").get("sequence"),
+        "linker-2",
+    )
+    if perturb.find_read(spec, READ_ID).get("strand") == "neg":
+        fixed_sequence = perturb.reverse_complement(fixed_sequence)
+        indel_sequence = perturb.reverse_complement(indel_sequence)
+    fixed_sequence = fixed_sequence.encode()
+    indel_sequence = indel_sequence.encode()
+    fixed_eligible = {
+        index
+        for index, record in enumerate(records)
+        if record[1].rstrip(b"\r\n")[fixed_start:fixed_stop] == fixed_sequence
+    }
+    indel_eligible = {
+        index
+        for index, record in enumerate(records)
+        if record[1].rstrip(b"\r\n")[indel_start:indel_stop] == indel_sequence
+    }
+    barcode_start, barcode_stop = READ_SPANS["barcode-3"]
+    barcode_eligible = {
+        index
+        for index, record in enumerate(records)
+        if record[1].rstrip(b"\r\n")[barcode_start:barcode_stop].decode()
+        in onlist_entries
+    }
+    for fraction in EVENT_FRACTIONS:
         suffix = fraction_label(fraction)
         conditions.append(
             read_mutation_condition(
@@ -534,19 +577,6 @@ def materialize_conditions(
                 ],
             )
         )
-        fixed_start, fixed_stop = READ_SPANS["linker-1"]
-        fixed_sequence = perturb.concrete_dna(
-            perturb.find_region(spec, "linker-1").get("sequence"),
-            "linker-1",
-        )
-        if perturb.find_read(spec, READ_ID).get("strand") == "neg":
-            fixed_sequence = perturb.reverse_complement(fixed_sequence)
-        fixed_sequence = fixed_sequence.encode()
-        fixed_eligible = {
-            index
-            for index, record in enumerate(records)
-            if record[1].rstrip(b"\r\n")[fixed_start:fixed_stop] == fixed_sequence
-        }
         conditions.append(
             read_mutation_condition(
                 condition_id=f"linker_1_substitution_{suffix}",
@@ -562,20 +592,15 @@ def materialize_conditions(
                             "stop": fixed_stop,
                         }
                     ],
-                    "details": {"target_position": fixed_start},
+                    "details": {
+                        "target_position": fixed_start + (fixed_stop - fixed_start) // 2
+                    },
                 },
                 variant="single_base_substitution",
                 eligible=fixed_eligible,
                 targets=[metric_target("fixed", "linker-1", "exact_match_fraction")],
             )
         )
-        barcode_start, barcode_stop = READ_SPANS["barcode-3"]
-        barcode_eligible = {
-            index
-            for index, record in enumerate(records)
-            if record[1].rstrip(b"\r\n")[barcode_start:barcode_stop].decode()
-            in onlist_entries
-        }
         conditions.append(
             read_mutation_condition(
                 condition_id=f"barcode_3_offlist_{suffix}",
@@ -599,35 +624,80 @@ def materialize_conditions(
                 onlist_entries=onlist_entries,
             )
         )
-
-    shifted = copy.deepcopy(spec)
-    perturb.shift_region_boundary(
-        perturb.find_region(shifted, "linker-2"),
-        perturb.find_region(shifted, "barcode-3"),
-        direction="left_to_right",
-        delta=1,
-    )
-    perturb.recompute_joined_regions(shifted)
-    conditions.append(
-        base_condition(
-            condition_id="boundary_shift_1bp",
-            kind="assay_error",
-            operator_id="S05",
-            event_fraction=None,
-            spec=shifted,
-            records=records,
-            records_changed=0,
-            mutation={
-                "description": "move one declared base from linker-2 to barcode-3",
-                "direction": "left_to_right",
-                "delta_bases": 1,
-            },
-            targets=[
-                metric_target("fixed", "linker-2", "exact_match_fraction"),
-                metric_target("onlist", "barcode-3", "exact_onlist_fraction"),
-            ],
+        conditions.append(
+            insertion_condition(
+                spec=spec,
+                records=records,
+                eligible=indel_eligible,
+                event_fraction=fraction,
+                inserted_bases=1,
+                insertion_site="internal",
+            )
         )
-    )
+
+    for fraction in INSERTION_LENGTH_FRACTIONS:
+        conditions.append(
+            insertion_condition(
+                spec=spec,
+                records=records,
+                eligible=indel_eligible,
+                event_fraction=fraction,
+                inserted_bases=2,
+                insertion_site="internal",
+            )
+        )
+        conditions.append(
+            insertion_condition(
+                spec=spec,
+                records=records,
+                eligible=indel_eligible,
+                event_fraction=fraction,
+                inserted_bases=1,
+                insertion_site="prefix",
+            )
+        )
+        conditions.append(
+            insertion_condition(
+                spec=spec,
+                records=records,
+                eligible=indel_eligible,
+                event_fraction=fraction,
+                inserted_bases=2,
+                insertion_site="prefix",
+            )
+        )
+
+    for delta in BOUNDARY_SHIFTS:
+        shifted = copy.deepcopy(spec)
+        perturb.shift_region_boundary(
+            perturb.find_region(shifted, "linker-2"),
+            perturb.find_region(shifted, "barcode-3"),
+            direction="left_to_right",
+            delta=delta,
+        )
+        perturb.recompute_joined_regions(shifted)
+        conditions.append(
+            base_condition(
+                condition_id=f"boundary_shift_{delta}bp",
+                kind="assay_error",
+                operator_id="S05",
+                event_fraction=None,
+                spec=shifted,
+                records=records,
+                records_changed=0,
+                mutation={
+                    "description": (
+                        f"move {delta} declared bases from linker-2 to barcode-3"
+                    ),
+                    "direction": "left_to_right",
+                    "delta_bases": delta,
+                },
+                targets=[
+                    metric_target("fixed", "linker-2", "exact_match_fraction"),
+                    metric_target("onlist", "barcode-3", "exact_onlist_fraction"),
+                ],
+            )
+        )
     quality_records, quality_details = complement.mutate_quality_records(
         records, operator_id="Q01", severity={"phred": 10}, seed=SEED
     )
@@ -647,7 +717,111 @@ def materialize_conditions(
             ],
         )
     )
+    profile_records = replace_region_quality(records, REGION_QUALITY_PHRED)
+    conditions.append(
+        base_condition(
+            condition_id="quality_by_region",
+            kind="quality_control",
+            operator_id="Q05",
+            event_fraction=1.0,
+            spec=spec,
+            records=profile_records,
+            records_changed=len(records),
+            mutation={
+                "description": "assign a distinct Phred score to each declared region",
+                "region_phred": REGION_QUALITY_PHRED,
+            },
+            targets=[
+                metric_target("quality", region_id, metric_name)
+                for region_id in READ_SPANS
+                for metric_name in ("mean_phred", "low_quality_base_fraction")
+            ],
+        )
+    )
     return conditions
+
+
+def insertion_condition(
+    *,
+    spec: dict[str, Any],
+    records: list[perturb.FastqRecord],
+    eligible: set[int] | None,
+    event_fraction: float,
+    inserted_bases: int,
+    insertion_site: str,
+) -> dict[str, Any]:
+    variants = {1: "single_base_insertion", 2: "two_base_insertion"}
+    variant = variants.get(inserted_bases)
+    if variant is None:
+        raise ValueError(f"unsupported insertion length: {inserted_bases}")
+    if insertion_site not in {"internal", "prefix"}:
+        raise ValueError(f"unsupported insertion site: {insertion_site}")
+    suffix = fraction_label(event_fraction)
+    length_prefix = "" if inserted_bases == 1 else f"{inserted_bases}nt_"
+    condition_prefix = (
+        "boundary_insertion" if insertion_site == "internal" else "prefix_insertion"
+    )
+    target_position = READ_SPANS["linker-2"][0] if insertion_site == "internal" else 0
+    target_metrics = {
+        "umi": ("random", "sequence_entropy_fraction"),
+        "barcode-3": ("onlist", "exact_onlist_fraction"),
+        "linker-2": ("fixed", "exact_match_fraction"),
+        "barcode-2": ("onlist", "exact_onlist_fraction"),
+        "linker-1": ("fixed", "exact_match_fraction"),
+        "barcode-1": ("onlist", "exact_onlist_fraction"),
+    }
+    details: dict[str, Any] = {
+        "target_position": target_position,
+        "inserted_bases": inserted_bases,
+        "insertion_site": insertion_site,
+        "boundary_region_ids": (
+            ["barcode-3", "linker-2"] if insertion_site == "internal" else []
+        ),
+    }
+    if insertion_site == "prefix":
+        details["inserted_sequence"] = "A" * inserted_bases
+    return read_mutation_condition(
+        condition_id=f"{condition_prefix}_{length_prefix}{suffix}",
+        operator_id="D05",
+        event_fraction=event_fraction,
+        spec=spec,
+        records=records,
+        target={
+            "regions": [
+                {"region_id": region_id, "start": start, "stop": stop}
+                for region_id, (start, stop) in READ_SPANS.items()
+                if start >= target_position
+            ],
+            "details": details,
+        },
+        variant=variant,
+        eligible=eligible,
+        targets=[
+            metric_target(check, region_id, metric_name)
+            for region_id, (check, metric_name) in target_metrics.items()
+            if READ_SPANS[region_id][0] >= target_position
+        ],
+    )
+
+
+def replace_region_quality(
+    records: list[perturb.FastqRecord], region_phred: dict[str, int]
+) -> list[perturb.FastqRecord]:
+    if set(region_phred) != set(READ_SPANS):
+        raise ValueError("region quality profile must cover every projected region")
+    result = []
+    for record in records:
+        quality = bytearray(record[3].rstrip(b"\r\n"))
+        if len(quality) < max(stop for _, stop in READ_SPANS.values()):
+            raise ValueError("FASTQ record is too short for the region quality profile")
+        for region_id, (start, stop) in READ_SPANS.items():
+            phred = region_phred[region_id]
+            if not 0 <= phred <= 93:
+                raise ValueError(f"invalid Phred score for {region_id}: {phred}")
+            quality[start:stop] = bytes([phred + 33]) * (stop - start)
+        newline = b"\r\n" if record[3].endswith(b"\r\n") else b"\n"
+        result.append((record[0], record[1], record[2], bytes(quality) + newline))
+    return result
 
 
 def read_mutation_condition(
@@ -1014,7 +1188,7 @@ def analyze_conditions(
         row for row in condition_rows if row["condition_kind"] == "assay_error"
     ]
     quality = next(
-        row for row in condition_rows if row["condition_kind"] == "quality_control"
+        row for row in condition_rows if row["condition_id"] == "quality_phred10"
     )
     summary = {
         "analysis_status": "pilot",
@@ -1157,7 +1331,8 @@ def condition_manifest(condition: dict[str, Any]) -> dict[str, Any]:
 
 
 def fraction_label(value: float) -> str:
-    return f"{round(value * 100):d}pct"
+    percent = f"{value * 100:.2f}".rstrip("0").rstrip(".").replace(".", "p")
+    return f"{percent}pct"
 
 
 def nullable(value: Any) -> Any:

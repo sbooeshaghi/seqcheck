@@ -511,7 +511,7 @@ class MaterializePerturbationsTests(unittest.TestCase):
 
         self.assertTrue(manifest["valid"])
         self.assertEqual(manifest["sample_source"]["kind"], "policy_sample_bundle")
-        self.assertEqual(len(conditions), 13)
+        self.assertEqual(len(conditions), 14)
 
     def test_materializer_emits_complete_deterministic_conditions(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -555,11 +555,14 @@ class MaterializePerturbationsTests(unittest.TestCase):
         for condition in conditions:
             by_operator.setdefault(condition["operator_id"], []).append(condition)
         self.assertTrue(validation["valid"])
-        self.assertEqual(validation["counts"]["conditions"], 13)
+        self.assertEqual(validation["counts"]["conditions"], 14)
         self.assertEqual(validation["counts"]["skips"], 5)
         self.assertEqual(len(by_operator["CLEAN"]), 1)
         self.assertEqual(len(by_operator["S08"]), 2)
         self.assertEqual(len(by_operator["D04"]), 2)
+        self.assertEqual(len(by_operator["D05"]), 1)
+        self.assertEqual(by_operator["D05"][0]["variant"], "single_base_insertion")
+        self.assertEqual(by_operator["D05"][0]["mutated_record_count"], 2)
         self.assertEqual(by_operator["S10"][0]["observed_seqspec_check"], "failure")
         self.assertTrue(
             all(

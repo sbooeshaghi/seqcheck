@@ -1,7 +1,5 @@
-use crate::context::{load_resolved_inputs, LoadedInputs};
-use crate::report::{
-    input_check_result, write_report, AssessmentType, AtomicResult, Report, ResultBuilder,
-};
+use crate::context::LoadedInputs;
+use crate::report::{input_check_result, AssessmentType, AtomicResult, Report, ResultBuilder};
 use crate::scan::{run_collector, FastqCollector, FastqRecord};
 use crate::CommonMetricArgs;
 use anyhow::Result;
@@ -28,25 +26,19 @@ pub(crate) struct LengthCollector {
 }
 
 pub fn run(args: &LengthArgs) -> Result<()> {
-    let loaded = load_resolved_inputs(
-        &args.common.spec,
-        &args.common.modality,
-        &args.common.fastqs,
-        args.common.n_reads,
-        args.common.auth_profile.as_deref(),
-    )?;
+    let loaded = args.common.input.load()?;
     let mut report = Report::new(
         "length",
-        args.common.spec.clone(),
-        &args.common.modality,
-        args.common.n_reads,
+        loaded.spec_source.clone(),
+        &args.common.input.modality,
+        args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
     report
         .results
-        .extend(collect_results(&loaded, args.common.n_reads)?);
+        .extend(collect_results(&loaded, args.common.input.n_reads)?);
 
-    write_report(&args.common.output, args.common.format, &report)
+    args.common.write_report(&report)
 }
 
 pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<AtomicResult>> {
@@ -78,7 +70,7 @@ impl FastqCollector for LengthCollector {
         let len = record.len();
         self.state.min_len = Some(self.state.min_len.map_or(len, |current| current.min(len)));
         self.state.max_len = self.state.max_len.max(len);
-        if (len as i64) < self.expected_min_len || (len as i64) > self.expected_max_len {
+        if !crate::measure::length_matches(len, self.expected_min_len, self.expected_max_len) {
             self.state.out_of_range_count += 1;
         }
         Ok(())
