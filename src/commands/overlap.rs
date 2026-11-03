@@ -632,11 +632,7 @@ fn observe_region(
     let mut record_mismatch_count = 0usize;
     state.observed_base_pair_count += observed_interval.len();
 
-    for (offset, (left_base, right_base)) in left_bases
-        .into_iter()
-        .zip(right_bases.into_iter())
-        .enumerate()
-    {
+    for (offset, (left_base, right_base)) in left_bases.into_iter().zip(right_bases).enumerate() {
         let shared_position =
             usize::try_from(observed_interval.start - region.shared_interval.start)
                 .unwrap_or_default()
