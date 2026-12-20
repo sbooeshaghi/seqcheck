@@ -3,8 +3,9 @@
 `seqcheck` validates sequencing reads against a `seqspec`.
 
 The paper scope is assay-aware QC, controlled error simulations, sampling,
-ontology-based design comparison, and read-structure inference. Read rescue and
-approximate localization remain exploratory, not production correction tools.
+ontology-based design comparison, and read-structure inference. The separate
+`filter` command now supports bounded, opt-in read correction; this does not
+change the frozen paper analyses or the exact QC measurements.
 See [the release review](docs/paper/RELEASE_REVIEW.md) for the frozen scope,
 validation records, and remaining publication steps.
 
@@ -16,11 +17,54 @@ This matters because a `seqspec` can be internally valid and still encode the wr
 
 `seqcheck` validates the reads that the `seqspec` claims to describe.
 
-The current Rust implementation keeps sequence checks exact:
+In a 0.6.0 spec, `offset` is the number of bases skipped after the primer
+in sequencing order. Positions in QC and filtering still start at zero in
+the FASTQ. For example, skipping two bases of an eight-base barcode and
+retaining four compares bases 3 through 6 of each oriented onlist entry.
+An exact match to those four bases does not identify a unique full barcode.
+Filtering does not add the skipped bases back. An absent offset means zero.
+
+The QC commands keep sequence checks exact:
 
 - no fuzzy barcode matching
 - no approximate fixed-sequence matching
 - no whole-read composition, duplication, or adapter-content modules
+
+Optional `--distance hamming[:N]` or `--distance levenshtein[:N]` adds
+nearest-onlist diagnostics to `onlist` and `check`. It does not change these
+exact QC measurements or the filtering rules. `N` defaults to 1 and may be 1 or 2.
+
+`filter` is separate from QC: by default, it keeps canonical exact matches unchanged and
+attempts correction only on nonmatching reads. Corrections require one complete
+design-compatible sequence under the permitted rules, not proof of the original
+molecule. See [filtering and correction](docs/FILTER.md) for the typed rules,
+ambiguity handling, quality policy, and limitations.
+
+```bash
+seqcheck filter -s spec.yaml -m rna -t perfect,substitution \
+  --output-dir filtered reads.fastq.gz
+```
+
+Optional `--paired-recovery read-through` trims a supported short-insert
+read-through suffix and repairs technical-mate `N` calls only from unambiguous
+observed mate bases. The technical mate stays unchanged when already matching;
+the trimmed insert may be shorter than the unchanged spec. Use
+`--paired-min-length` to reject supported inserts too short for downstream use.
+See [paired recovery requirements](docs/FILTER.md#optional-paired-read-through-recovery).
+
+Optional `-t fixed-missing` fills fixed-region Ns from the seqspec only when
+the original surrounding constraints have one supported location and
+orientation. Filled bases are labeled as inferred and assigned Q0; unknown
+barcode and UMI bases are not filled. See [fixed missing calls](docs/FILTER.md#filling-missing-fixed-calls).
+
+Unlike measurement commands, `filter` streams all supplied records by default.
+It groups files by their positions in the seqspec read file lists, requires all
+mates in each selected group, and writes them in seqspec read order. A tuple is
+retained only if every mate is eligible; record order stays synchronized. It does not replace
+the source FASTQs and writes a decision log and hashed completion manifest.
+Add `--write-rejected` (alias `--not-matching`) to also save rejected original
+tuples in the output directory's `rejected/` subdirectory. Rejection can mean
+an ambiguous correction or a failed mate, not just a nominal mismatch.
 
 Base quality is summarized separately for every projected region. By default,
 `quality` warns when more than 10% of bases in a region, or at any one position
@@ -145,6 +189,10 @@ Arguments:
 - `--auth-profile`: optional auth profile for remote resources declared in the seqspec
 - `FASTQ...`: one or more FASTQ files to inspect
 
+Auth profiles require HTTPS when sending credentials. Use an auth profile
+instead of credentials embedded in a URL. The original URL is used for
+retrieval. Reports omit remote query parameters and fragments.
+
 `check` and `quality` also accept:
 
 - `--minimum-phred`: score below which a base is low quality; default `20`
@@ -189,6 +237,10 @@ records. Unresolved geometry is not a match; a known violation establishes a
 mismatch even if other regions cannot be checked. This is not a quality or UMI
 uniqueness test. Add `--require-canonical` to also require A/C/G/T-only reads,
 as in the Parse joint-agreement analysis.
+
+For example, an `N` in an otherwise unconstrained UMI can match the read
+structure. It fails `--require-canonical` and is not eligible for
+`filter -t perfect`. Structural agreement alone is not a filtering decision.
 
 ### Read Structure Patterns
 
@@ -293,6 +345,9 @@ reads make it unresolved. Supplying a subset does not establish agreement for
 missing read objects. Use `--independent` explicitly to select each input on its
 own. Tuple streams must have matching normalized record names and equal record
 counts within the inspected prefix. No sorting or inferred pairing is performed.
+For declared files, synchronized inputs must also have the same position
+in each read's file list. `complete_declared_tuple` refers to the selected
+position; `all_declared_files_supplied` refers to the whole modality.
 
 ```bash
 seqcheck extract -s spec.yaml -m rna -n 0 --finding offlist \
@@ -319,7 +374,38 @@ orientation or multiple hits are evidence, not unique reversal or duplication
 calls; palindromic and repeated sequences can satisfy these findings while still
 matching at the declared position.
 
+### Technical sequences
+
+To look for known technical sequences, supply a two-column file of names
+and sequences. For example, to count the 10x template-switching oligo (TSO)
+in the bundled R2 reads:
+
+```bash
+seqcheck motif -s examples/10xv3/spec.yaml -m rna -n 0 \
+  --motifs examples/10xv3/motifs.tsv examples/10xv3/fastqs/R2.fastq.gz
+```
+
+The report distinguishes a motif followed by a possible insert from a
+motif followed immediately by poly(A). It also detects motifs missing
+one or two terminal bases next to poly(A) and reports a single base
+interrupting an A run. Use `--motif-strict` to disable both rules.
+Reads with an unexplained interruption are counted separately from
+fully covered reads. Neither observation changes filtering.
+
+Use the same `--motifs` option with `check` or `inspect`. To see only reads
+with a hit inside a resolved random biological region, use
+`inspect --motifs motifs.tsv --motif-unexpected-only`. See
+[motif checks](docs/MOTIF.md) for thresholds, coordinates, and limitations.
+
 ### Sampling and Output Contracts
+
+Opt-in `check --library-search` and `inspect --library-search` search full fixed
+sequences and onlist entries from the shared library across each read. They
+report unexpected positions, regions outside the declared read span, and
+uniquely localized adjacent-region evidence. Isolated barcode-list hits are not
+treated as errors. Exact agreement and filtering remain unchanged. See
+[library-wide sequence checks](docs/LIBRARY_SEARCH.md) for evidence rules and
+inspection selection.
 
 `--sampling reservoir -n N --seed 17` selects whole supplied tuples once, then
 reuses them for QC, inspection, extraction, and overlap. Memory is bounded by N
@@ -454,6 +540,9 @@ Focused commands measure one property; `cut` and `hist` examine region sequences
 - `onlist`
 - `random`
 
+Add `--motifs TSV` for `motif`, or `--library-search` for sequences
+declared in the library. Neither diagnostic changes agreement or filtering.
+
 It does not run `cut` or `hist`. Those remain drill-down tools.
 
 ## HTML Report
@@ -536,6 +625,13 @@ proof of a unique region location. Existing match fractions and QC assessments
 still test the declared coordinates and orientation. The fixed check's older
 `orientation_counts` metric remains a comparison of four library-sequence
 transforms at those declared coordinates, not a whole-read orientation call.
+
+`hist` and `random` count uppercase sequences; `cut` and `extract` preserve
+the original case. `random` and `check` limit the number of distinct
+sequence entries across all random regions and their offset windows to
+5,000,000 per input. If the limit is reached, adding a new entry fails
+instead of reporting approximate results. Use a smaller sample or raise
+`--max-random-sequences` when memory permits.
 
 The random-region entropy fraction is descriptive. It compares the observed
 canonical sequence distribution with the maximum entropy possible for the
@@ -793,6 +889,46 @@ seqcheck auth resolve https://api.data.igvf.org/reference-files/...
 ```
 
 `onlist` reads remote whitelist files directly from their URL. It does not require a local staged copy. If a whitelist cannot be loaded, the command stops and points the user to `seqspec check`, which owns validation of declared resources.
+
+### Optional Onlist Distance Diagnostics
+
+```bash
+seqcheck onlist -s spec.yaml -m rna --distance hamming:2 reads.fastq.gz
+seqcheck check -s spec.yaml -m rna --distance levenshtein reads.fastq.gz
+```
+
+Use `hamming` for substitutions only, or `levenshtein` for substitutions,
+insertions and deletions. The optional `:N` sets a maximum of one or two edits;
+without it, the limit is one. A single `METRIC[:N]` value avoids confusing an
+optional number with a FASTQ filename. Without `--distance`, reports and
+assessments are unchanged, and no distance search is performed.
+
+The diagnostic compares the extracted **declared slice** with the same projected,
+read-oriented onlist used for exact QC. It does not change orientation or move
+the slice boundary. In particular, Levenshtein distance is not a search for
+longer or shorter barcode windows in the read. Existing localization metrics
+report displaced exact hits separately.
+
+`distance_counts` partitions covered canonical slices into exact matches, unique
+nearest candidates, and equally near candidates by distance. Separate metrics
+count slices with no nearby candidate and slices containing non-ACGT bases.
+Unknown bases are not guessed. Exact matches take precedence; additional
+candidates around an exact match are not searched.
+
+`distance_edit_profile` reports observed versus candidate bases, edit type,
+one-based region and read positions, mean reported quality, Q30 counts, and
+Phred histograms. Only unique nearest candidates with one optimal edit alignment
+contribute. Ambiguous Levenshtein alignments are counted, not given arbitrary
+positions. A deletion has no observed-base quality and uses the boundary before
+the named position; position `width + 1` is after the extracted slice. Counts are
+edit events, so a read can contribute at more than one position.
+
+`distance_unique_nearest_with_competing_count` reports unique nearest candidates
+that also have farther alternatives within the requested radius. These may be
+assignable under a nearest-first policy but are not unique across the whole
+radius. This diagnostic never declares a read recoverable or changes `filter`,
+which tests complete reconstructions under its own explicit rules. Candidate
+agreement is not proof of the original barcode or of a sequencing-error mechanism.
 
 ## Examples
 

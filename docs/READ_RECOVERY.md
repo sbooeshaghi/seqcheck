@@ -5,8 +5,10 @@ sequence is a different task. A sequence can satisfy the design without being
 the sequence that was originally present, particularly in random regions or when
 an error changes one valid barcode into another.
 
-Status: joint-pattern classification is implemented. Reconstruction is an
-analysis-only prototype; no command changes FASTQ sequences or qualities.
+Status: joint-pattern classification and a separate bounded `filter` command are
+implemented. See [FILTER.md](FILTER.md) for its explicit correction rules and
+quality policy. The Parse prototype below remains a historical analysis; its
+nearest-entry rule and rates are not the production filtering policy.
 
 ## Observations and compatible edits
 

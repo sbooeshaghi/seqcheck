@@ -8,13 +8,13 @@ use anyhow::{bail, Result};
 use clap::Args;
 use std::path::PathBuf;
 
-enum FastqWriter<'a> {
+pub(crate) enum FastqWriter<'a> {
     Plain(&'a mut dyn std::io::Write),
     Gzip(flate2::write::GzEncoder<&'a mut dyn std::io::Write>),
 }
 
 impl FastqWriter<'_> {
-    fn write_record(&mut self, record: &FastqRecord<'_>) -> Result<()> {
+    pub(crate) fn write_record(&mut self, record: &FastqRecord<'_>) -> Result<()> {
         let writer: &mut dyn std::io::Write = match self {
             Self::Plain(writer) => writer,
             Self::Gzip(writer) => writer,
@@ -27,7 +27,7 @@ impl FastqWriter<'_> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
+    pub(crate) fn finish(&mut self) -> Result<()> {
         if let Self::Gzip(writer) = self {
             writer.try_finish()?;
         }
@@ -82,6 +82,22 @@ pub struct RecordArgs {
 #[derive(Debug, Args)]
 pub struct InspectArgs {
     #[command(flatten)]
+    pub motifs: crate::motif::MotifOptions,
+    #[arg(
+        long,
+        requires = "motifs",
+        help = "Show only tuples with a motif inside a resolved random biological region (optionally restricted by -r)"
+    )]
+    pub motif_unexpected_only: bool,
+    #[command(flatten)]
+    pub library: crate::library_search::LibrarySearchArgs,
+    #[arg(
+        long,
+        requires = "library_search",
+        help = "Emit only tuples with unexpected library hits; combine with existing selectors by intersection"
+    )]
+    pub library_unexpected_only: bool,
+    #[command(flatten)]
     pub records: RecordArgs,
     #[arg(
         short,
@@ -132,6 +148,11 @@ impl RecordArgs {
             .filter(|r| self.region_id.as_ref().is_none_or(|id| id == &r.region_id));
         if self.finding.is_empty() {
             return self.region_id.is_none()
+                || observation.library_search.as_ref().is_some_and(|s| {
+                    s.hits
+                        .iter()
+                        .any(|h| self.region_id.as_ref() == Some(&h.region_id))
+                })
                 || regions.count() > 0
                 || self
                     .region_id
@@ -155,19 +176,32 @@ impl RecordArgs {
 }
 
 struct PreparedRecords {
+    motifs: Option<std::sync::Arc<crate::motif::Panel>>,
+    motif_unexpected_only: bool,
+    groups: Vec<Vec<usize>>,
     loaded: LoadedInputs,
     evaluators: Vec<ReadEvaluator>,
+    library: Vec<crate::library_search::LibrarySearch>,
+    library_unexpected_only: bool,
 }
 
 impl PreparedRecords {
-    fn new(args: &RecordArgs) -> Result<Self> {
+    fn new(args: &RecordArgs, library_search: bool) -> Result<Self> {
         let input = &args.input;
         let loaded = input.resolve()?;
+        let groups = crate::tuples::groups(&loaded, args.independent)?;
         if let Some(id) = &args.region_id {
-            if !loaded.inputs.iter().any(|i| {
-                i.coordinates.iter().any(|r| &r.region.region_id == id)
-                    || i.indeterminate_regions.iter().any(|r| &r.region_id == id)
-            }) {
+            let in_library = library_search
+                && loaded
+                    .spec
+                    .get_libspec(&input.modality)
+                    .is_some_and(|l| l.get_leaves().iter().any(|r| &r.region_id == id));
+            if !in_library
+                && !loaded.inputs.iter().any(|i| {
+                    i.coordinates.iter().any(|r| &r.region.region_id == id)
+                        || i.indeterminate_regions.iter().any(|r| &r.region_id == id)
+                })
+            {
                 bail!("region '{id}' is not projected onto any supplied read");
             }
         }
@@ -186,7 +220,15 @@ impl PreparedRecords {
         if !loaded.input_check.missing_expected_files.is_empty() {
             eprintln!("warning: supplied reads are a subset of the declared modality; {} expected files are missing", loaded.input_check.missing_expected_files.len());
         }
-        Ok(Self { loaded, evaluators })
+        Ok(Self {
+            motifs: None,
+            motif_unexpected_only: false,
+            groups,
+            loaded,
+            evaluators,
+            library: Vec::new(),
+            library_unexpected_only: false,
+        })
     }
 
     fn sample(&mut self, args: &RecordArgs) -> Result<()> {
@@ -203,57 +245,64 @@ impl PreparedRecords {
 
     fn visit<F>(&self, args: &RecordArgs, mut write: F) -> Result<serde_json::Value>
     where
-        F: FnMut(&[usize], &[FastqRecord<'_>], &[ReadObservation]) -> Result<()>,
+        F: FnMut(&[usize], bool, &[FastqRecord<'_>], &[ReadObservation]) -> Result<()>,
     {
-        let groups = if args.independent {
-            (0..self.loaded.inputs.len())
-                .map(|i| vec![i])
-                .collect::<Vec<_>>()
-        } else {
-            vec![(0..self.loaded.inputs.len()).collect()]
-        };
         let mut inspected = vec![0usize; self.loaded.inputs.len()];
         let mut selected_counts = inspected.clone();
-        for indices in groups {
+        let mut complete = true;
+        for indices in &self.groups {
+            let group_complete =
+                crate::tuples::complete(&self.loaded, &args.input.modality, indices);
+            complete &= group_complete;
             let inputs = indices
                 .iter()
                 .map(|i| self.loaded.inputs[*i].clone())
                 .collect::<Vec<_>>();
             scan_read_tuples(&inputs, args.input.n_reads, |records| {
-                for i in &indices {
+                for i in indices {
                     inspected[*i] += 1;
                 }
                 let observations = indices
                     .iter()
                     .zip(records)
-                    .map(|(i, r)| self.evaluators[*i].observe(*r))
-                    .collect::<Vec<_>>();
+                    .map(|(i, r)| {
+                        let mut observation = self.evaluators[*i].observe(*r);
+                        if let Some(panel) = &self.motifs {
+                            observation.motif =
+                                Some(panel.observe(&self.loaded.inputs[*i], r.sequence)?);
+                        }
+                        if let Some(search) = self.library.get(*i) {
+                            observation.library_search = Some(search.observe(*r)?);
+                        }
+                        Ok(observation)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let selected = args.agreement.map_or_else(
                     || observations.iter().any(|r| args.selected(r)),
                     |state| tuple_agreement(&observations) == state,
                 );
-                if selected {
-                    for i in &indices {
+                if selected
+                    && (!self.motif_unexpected_only
+                        || observations.iter().any(|r| {
+                            r.motif
+                                .as_ref()
+                                .is_some_and(|m| m.has_unexpected(args.region_id.as_deref()))
+                        }))
+                    && (!self.library_unexpected_only
+                        || observations.iter().any(|r| {
+                            r.library_search
+                                .as_ref()
+                                .is_some_and(|s| s.has_unexpected(args.region_id.as_deref()))
+                        }))
+                {
+                    for i in indices {
                         selected_counts[*i] += 1;
                     }
-                    write(&indices, records, &observations)?;
+                    write(indices, group_complete, records, &observations)?;
                 }
                 Ok(())
             })?;
         }
-        let complete = self.loaded.input_check.missing_expected_files.is_empty()
-            && (!args.independent || self.loaded.inputs.len() == 1)
-            && self
-                .loaded
-                .spec
-                .get_seqspec(&args.input.modality)
-                .iter()
-                .all(|r| {
-                    self.loaded
-                        .inputs
-                        .iter()
-                        .any(|i| i.read.read_id == r.read_id)
-                });
         Ok(serde_json::json!({
             "schema_version": "0.1.0",
             "seqcheck_version": env!("CARGO_PKG_VERSION"),
@@ -261,6 +310,7 @@ impl PreparedRecords {
             "modality": args.input.modality,
             "independent": args.independent,
             "complete_declared_tuple": complete,
+            "all_declared_files_supplied": self.loaded.input_check.missing_expected_files.is_empty(),
             "sampling_method": if args.input.n_reads == 0 {
                 "all"
             } else if args.input.sampling == crate::sampling::Sampling::Reservoir {
@@ -271,6 +321,10 @@ impl PreparedRecords {
             "sampling": self.loaded.input_check.sampling,
             "requested_records": args.input.n_reads,
             "selection": {
+                "library_search": !self.library.is_empty(),
+                "motif_panel": self.motifs.as_deref(),
+                "motif_unexpected_only": self.motif_unexpected_only,
+                "library_unexpected_only": self.library_unexpected_only,
                 "region_id": args.region_id,
                 "finding": args.finding,
                 "pattern": args.pattern,
@@ -299,7 +353,23 @@ fn write_summary(output: Option<RecordOutput>, value: &serde_json::Value) -> Res
 }
 
 pub fn inspect(args: &InspectArgs) -> Result<()> {
-    let mut prepared = PreparedRecords::new(&args.records)?;
+    let motifs = args.motifs.load()?;
+    let mut prepared = PreparedRecords::new(&args.records, args.library.library_search)?;
+    prepared.motifs = motifs;
+    prepared.motif_unexpected_only = args.motif_unexpected_only;
+    if args.library.library_search {
+        let catalog = crate::library_search::LibraryCatalog::new(
+            &prepared.loaded,
+            &args.records.input.modality,
+        )?;
+        prepared.library = prepared
+            .loaded
+            .inputs
+            .iter()
+            .map(|i| crate::library_search::LibrarySearch::new(catalog.clone(), i, &args.library))
+            .collect();
+        prepared.library_unexpected_only = args.library_unexpected_only;
+    }
     crate::record_output::ensure_distinct(
         &args
             .output
@@ -316,27 +386,13 @@ pub fn inspect(args: &InspectArgs) -> Result<()> {
         .transpose()?;
     let mut output = RecordOutput::new(args.output.as_deref())?;
     prepared.sample(&args.records)?;
-    let summary = prepared.visit(&args.records, |indices, _, observations| {
-        let complete = prepared
-            .loaded
-            .input_check
-            .missing_expected_files
-            .is_empty()
-            && indices.len() == prepared.loaded.inputs.len()
-            && prepared
-                .loaded
-                .spec
-                .get_seqspec(&args.records.input.modality)
-                .iter()
-                .all(|read| {
-                    indices
-                        .iter()
-                        .any(|i| prepared.loaded.inputs[*i].read.read_id == read.read_id)
-                });
-        let value = serde_json::json!({
+    let summary = prepared.visit(&args.records, |_, complete, _, observations| {
+        let mut value = serde_json::json!({
             "schema_version": "0.1.0",
             "seqcheck_version": env!("CARGO_PKG_VERSION"),
             "complete_declared_tuple": complete,
+            "all_declared_files_supplied": prepared.loaded.input_check.missing_expected_files.is_empty(),
+            "require_canonical": args.records.require_canonical,
             "supplied_tuple_agreement": tuple_agreement(observations),
             "spec": prepared.loaded.spec_source,
             "modality": args.records.input.modality,
@@ -351,6 +407,10 @@ pub fn inspect(args: &InspectArgs) -> Result<()> {
             "requested_records": args.records.input.n_reads,
             "reads": observations
         });
+        if args.library.library_search {
+            value["library_shared_onlist_hits"] = serde_json::json!(crate::library_search::shared_onlist_hits(observations));
+            value["library_search_policy"] = serde_json::json!({"minimum_anchor_length":args.library.library_min_anchor_length,"maximum_hits_per_read":args.library.library_max_hits,"diagnostic_only":true});
+        }
         serde_json::to_writer(&mut output.writer, &value)?;
         writeln!(&mut output.writer)?;
         Ok(())
@@ -360,7 +420,7 @@ pub fn inspect(args: &InspectArgs) -> Result<()> {
 }
 
 pub fn extract(args: &ExtractArgs) -> Result<()> {
-    let mut prepared = PreparedRecords::new(&args.records)?;
+    let mut prepared = PreparedRecords::new(&args.records, false)?;
     if prepared.loaded.inputs.len() > 1 && args.output_dir.is_none() {
         bail!("multiple read objects require --output-dir; FASTQs are never interleaved");
     }
@@ -446,7 +506,7 @@ pub fn extract(args: &ExtractArgs) -> Result<()> {
         })
         .collect();
     prepared.sample(&args.records)?;
-    let mut summary = prepared.visit(&args.records, |indices, records, _| {
+    let mut summary = prepared.visit(&args.records, |indices, _, records, _| {
         for (i, record) in indices.iter().zip(records) {
             writers[*i].write_record(record)?;
         }

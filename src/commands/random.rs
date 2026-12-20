@@ -5,17 +5,27 @@ use crate::report::{
 use crate::scan::{extract_region, run_collector, FastqCollector, FastqRecord};
 use crate::sequence::{format_signed_offset, is_concrete_dna};
 use crate::CommonMetricArgs;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::collections::{BTreeMap, HashMap};
 
 const DNA_BITS_PER_BASE: f64 = 2.0;
 const TOP_SEQUENCE_LIMIT: usize = 10;
+const DEFAULT_RANDOM_LIMIT: u32 = 5_000_000;
 const LOCALIZATION_OFFSETS: [i64; 5] = [-2, -1, 0, 1, 2];
 
 #[derive(Debug, clap::Args)]
 pub struct RandomArgs {
     #[command(flatten)]
+    pub limits: RandomLimits,
+    #[command(flatten)]
     pub common: CommonMetricArgs,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RandomLimits {
+    #[arg(long, default_value_t = DEFAULT_RANDOM_LIMIT, value_parser = clap::value_parser!(u32).range(1..),
+        help = "Limit distinct sequences across random regions and offset windows per input; fail rather than approximate diversity")]
+    pub max_random_sequences: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -29,6 +39,7 @@ struct RandomRegionState {
 }
 
 pub(crate) struct RandomCollector {
+    remaining: usize,
     file_id: String,
     read_id: String,
     regions: Vec<seqspec::region::RegionCoordinate>,
@@ -44,33 +55,63 @@ pub fn run(args: &RandomArgs) -> Result<()> {
         args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
-    report
-        .results
-        .extend(collect_results(&loaded, args.common.input.n_reads)?);
+    report.results.extend(collect_with_limit(
+        &loaded,
+        args.common.input.n_reads,
+        args.limits.max_random_sequences,
+    )?);
 
     args.common.write_report(&report)
 }
 
 pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<AtomicResult>> {
+    collect_with_limit(loaded, n_reads, DEFAULT_RANDOM_LIMIT)
+}
+
+fn collect_with_limit(
+    loaded: &LoadedInputs,
+    n_reads: usize,
+    limit: u32,
+) -> Result<Vec<AtomicResult>> {
     let mut results = Vec::new();
 
     for input in &loaded.inputs {
-        results.extend(run_collector(input, n_reads, RandomCollector::new(input))?);
+        results.extend(run_collector(
+            input,
+            n_reads,
+            RandomCollector::new(input, limit),
+        )?);
     }
 
     Ok(results)
 }
 
 impl RandomCollector {
-    pub(crate) fn new(input: &crate::context::ResolvedInput) -> Self {
+    pub(crate) fn new(input: &crate::context::ResolvedInput, limit: u32) -> Self {
         let regions = filter_regions_by_sequence_type(input, "random");
         Self {
+            remaining: limit as usize,
             file_id: input.file_id(),
             read_id: input.read.read_id.clone(),
             state: vec![RandomRegionState::default(); regions.len()],
             regions,
         }
     }
+}
+
+fn count_sequence(
+    counts: &mut HashMap<String, usize>,
+    sequence: &str,
+    remaining: &mut usize,
+) -> Result<()> {
+    if let Some(count) = counts.get_mut(sequence) {
+        *count += 1;
+    } else {
+        ensure!(*remaining > 0, "exceeded --max-random-sequences for this input; reduce -n, use reservoir sampling, or raise the limit");
+        *remaining -= 1;
+        counts.insert(sequence.to_owned(), 1);
+    }
+    Ok(())
 }
 
 impl FastqCollector for RandomCollector {
@@ -90,21 +131,24 @@ impl FastqCollector for RandomCollector {
                 };
                 self.state[idx].offset_covered_counts[offset_index] += 1;
                 if offset != 0 && is_concrete_dna(observed) {
-                    *self.state[idx]
-                        .offset_canonical_sequences
-                        .entry(offset)
-                        .or_default()
-                        .entry(observed.to_string())
-                        .or_insert(0) += 1;
+                    count_sequence(
+                        self.state[idx]
+                            .offset_canonical_sequences
+                            .entry(offset)
+                            .or_default(),
+                        observed,
+                        &mut self.remaining,
+                    )?;
                 }
             }
             match extract_region(&sequence, region) {
                 Some(observed) => {
                     self.state[idx].covered_count += 1;
-                    *self.state[idx]
-                        .sequences
-                        .entry(observed.clone())
-                        .or_insert(0) += 1;
+                    count_sequence(
+                        &mut self.state[idx].sequences,
+                        &observed,
+                        &mut self.remaining,
+                    )?;
                     if !is_concrete_dna(&observed) {
                         self.state[idx].ambiguous_sequence_count += 1;
                     }

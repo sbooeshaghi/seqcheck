@@ -14,6 +14,14 @@ use anyhow::Result;
 
 #[derive(Debug, clap::Args)]
 pub struct CheckArgs {
+    #[command(flatten)]
+    pub motifs: crate::motif::MotifOptions,
+    #[command(flatten)]
+    pub limits: crate::commands::random::RandomLimits,
+    #[command(flatten)]
+    pub diagnostic: crate::onlist_distance::DistanceArgs,
+    #[command(flatten)]
+    pub library: crate::library_search::LibrarySearchArgs,
     #[arg(long, default_value_t = 10000, value_parser = clap::value_parser!(u32).range(1..),
         help = "Maximum distinct read-structure patterns per input; exceeding this fails rather than dropping counts")]
     pub max_structure_patterns: u32,
@@ -34,6 +42,8 @@ pub struct CheckArgs {
 }
 
 struct CheckCollectorBundle {
+    motif: Option<crate::commands::motif::MotifCollector>,
+    library: Option<crate::library_search::LibraryCollector>,
     input: crate::context::ResolvedInput,
     require_canonical: bool,
     agreement_counts: [usize; 3],
@@ -57,6 +67,7 @@ pub fn run(args: &CheckArgs) -> Result<()> {
         args.overlap.maximum_overlap_mismatch_fraction,
         args.overlap.minimum_overlap_comparable_fraction,
     )?;
+    let motifs = args.motifs.load()?;
     let loaded = args.common.input.load()?;
 
     let mut report = Report::new(
@@ -66,19 +77,29 @@ pub fn run(args: &CheckArgs) -> Result<()> {
         args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
+    let catalog = args
+        .library
+        .library_search
+        .then(|| crate::library_search::LibraryCatalog::new(&loaded, &args.common.input.modality))
+        .transpose()?;
 
     for input in &loaded.inputs {
-        report.results.extend(run_collector(
+        let collector = CheckCollectorBundle::new(
             input,
-            args.common.input.n_reads,
-            CheckCollectorBundle::new(
-                input,
-                &loaded.remote_access,
-                quality_policy,
-                args.require_canonical,
-                args.max_structure_patterns as usize,
-            )?,
-        )?);
+            quality_policy,
+            args,
+            motifs
+                .as_ref()
+                .map(|panel| crate::commands::motif::MotifCollector::new(input, panel.clone())),
+            catalog.as_ref().map(|c| {
+                crate::library_search::LibraryCollector::new(
+                    crate::library_search::LibrarySearch::new(c.clone(), input, &args.library),
+                )
+            }),
+        )?;
+        report
+            .results
+            .extend(run_collector(input, args.common.input.n_reads, collector)?);
     }
     report.results.extend(overlap::collect_results(
         &loaded,
@@ -93,24 +114,28 @@ pub fn run(args: &CheckArgs) -> Result<()> {
 impl CheckCollectorBundle {
     fn new(
         input: &crate::context::ResolvedInput,
-        remote_access: &crate::auth::RemoteAccess,
         quality_policy: QualityPolicy,
-        require_canonical: bool,
-        max_structure_patterns: usize,
+        args: &CheckArgs,
+        motif: Option<crate::commands::motif::MotifCollector>,
+        library: Option<crate::library_search::LibraryCollector>,
     ) -> Result<Self> {
         Ok(Self {
+            motif,
+            library,
             input: input.clone(),
-            require_canonical,
+            require_canonical: args.require_canonical,
             agreement_counts: [0; 3],
-            structure_counts: crate::structure::StructureCounts::new(max_structure_patterns),
+            structure_counts: crate::structure::StructureCounts::new(
+                args.max_structure_patterns as usize,
+            ),
             length: LengthCollector::new(input),
             coverage: CoverageCollector::new(input),
             quality: QualityCollector::new(input, quality_policy),
             composition: CompositionCollector::new(input),
             primer: PrimerCollector::new(input),
             fixed: FixedCollector::new(input)?,
-            onlist: OnlistCollector::new(input, remote_access)?,
-            random: RandomCollector::new(input),
+            onlist: OnlistCollector::new(input, args.diagnostic.distance)?,
+            random: RandomCollector::new(input, args.limits.max_random_sequences),
         })
     }
 }
@@ -119,6 +144,12 @@ impl FastqCollector for CheckCollectorBundle {
     type Output = Vec<AtomicResult>;
 
     fn observe(&mut self, record: FastqRecord<'_>) -> Result<()> {
+        if let Some(motif) = &mut self.motif {
+            motif.observe(record)?;
+        }
+        if let Some(library) = &mut self.library {
+            library.observe(record)?;
+        }
         self.length.observe(record)?;
         self.coverage.observe(record)?;
         self.quality.observe(record)?;
@@ -167,6 +198,12 @@ impl FastqCollector for CheckCollectorBundle {
 
     fn finish(self, sampled_count: usize) -> Vec<AtomicResult> {
         let mut results = Vec::new();
+        if let Some(motif) = self.motif {
+            results.push(motif.finish(sampled_count));
+        }
+        if let Some(library) = self.library {
+            results.push(library.finish(sampled_count));
+        }
         let mut agreement = crate::report::ResultBuilder::new(
             "agreement",
             vec![self.input.file_id()],

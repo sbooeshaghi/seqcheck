@@ -49,7 +49,10 @@ pub fn run(args: &HistArgs) -> Result<()> {
                 match extract_region(record.sequence, &target) {
                     Some(observed) => {
                         state.covered_count += 1;
-                        *state.counts.entry(observed).or_insert(0) += 1;
+                        *state
+                            .counts
+                            .entry(observed.to_ascii_uppercase())
+                            .or_insert(0) += 1;
                     }
                     None => {
                         state.short_read_count += 1;
@@ -95,7 +98,7 @@ pub fn run(args: &HistArgs) -> Result<()> {
         );
         let histogram_id = result.observed_records(
             "sequence_histogram",
-            "Exact histogram of extracted sequences for this region.",
+            "Exact histogram of extracted sequences, normalized to uppercase.",
             top_sequences(&state.counts, usize::MAX),
         );
         let observed_ids = vec![sampled_id, covered_id, short_id, histogram_id];

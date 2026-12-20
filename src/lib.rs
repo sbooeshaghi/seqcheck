@@ -3,18 +3,23 @@ pub mod commands;
 pub mod context;
 pub mod html_report;
 pub mod inference;
+pub mod library_search;
 
 mod input;
 pub mod measure;
+pub mod motif;
+pub mod onlist_distance;
 pub mod patterns;
 pub mod placement;
 mod record_output;
+pub mod recovery;
 pub mod report;
 pub mod sampling;
 pub mod scan;
 pub mod sequence;
 pub mod structure;
 mod timestamp;
+mod tuples;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -44,6 +49,8 @@ pub enum Commands {
     Inspect(commands::records::InspectArgs),
     /// Select original FASTQ records by findings; retain supplied tuples by default.
     Extract(commands::records::ExtractArgs),
+    /// Filter supplied tuples and correct uniquely supported, explicitly permitted errors.
+    Filter(commands::filter::FilterArgs),
     /// Measure observed coverage of declared regions.
     Coverage(commands::coverage::CoverageArgs),
     /// Extract sequences within one declared region.
@@ -54,6 +61,8 @@ pub enum Commands {
     Hist(commands::hist::HistArgs),
     /// Compare read lengths with the declared range.
     Length(commands::length::LengthArgs),
+    /// Locate named technical sequences and describe their regional context.
+    Motif(commands::motif::MotifArgs),
     /// Measure barcode-list membership, positions, and orientations.
     Onlist(commands::onlist::OnlistArgs),
     /// Compare bases shared by read objects within declared regions.
@@ -197,12 +206,14 @@ pub fn run() -> Result<()> {
         Commands::Infer(args) => commands::infer::run(&args),
         Commands::Inspect(args) => commands::records::inspect(&args),
         Commands::Extract(args) => commands::records::extract(&args),
+        Commands::Filter(args) => commands::filter::run(&args),
         Commands::Check(args) => commands::check::run(&args),
         Commands::Coverage(args) => commands::coverage::run(&args),
         Commands::Cut(args) => commands::cut::run(&args),
         Commands::Fixed(args) => commands::fixed::run(&args),
         Commands::Hist(args) => commands::hist::run(&args),
         Commands::Length(args) => commands::length::run(&args),
+        Commands::Motif(args) => commands::motif::run(&args),
         Commands::Onlist(args) => commands::onlist::run(&args),
         Commands::Overlap(args) => commands::overlap::run(&args),
         Commands::Primer(args) => commands::primer::run(&args),

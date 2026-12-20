@@ -49,6 +49,7 @@
     if (typeof value === "number") {
       return Number.isInteger(value) ? value.toLocaleString() : value.toPrecision(4);
     }
+    if (typeof value === "object") return esc(JSON.stringify(value));
     return esc(value);
   }
 

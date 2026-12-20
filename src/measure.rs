@@ -1,9 +1,9 @@
 //! Exact per-read evidence shared by aggregate QC and read inspection.
 
-use crate::context::{load_onlist, LoadedOnlist, ResolvedInput};
+use crate::context::{LoadedOnlist, ResolvedInput};
 use crate::scan::{extract_region, extract_region_slice, FastqRecord};
 use crate::sequence::{
-    find_all_exact_hits, is_concrete_dna, project_sequence_to_read, reverse_complement_sequence,
+    find_all_exact_hits, is_concrete_dna, project_read_slice, reverse_complement_sequence,
 };
 use anyhow::{anyhow, Result};
 use seqspec::region::RegionCoordinate;
@@ -76,11 +76,19 @@ pub fn project_onlist_to_region(
     negative: bool,
 ) -> LoadedOnlist {
     let width = (region.stop - region.start) as usize;
-    list.entries = list
-        .entries
-        .into_iter()
-        .filter_map(|entry| project_sequence_to_read(&entry, width, negative))
-        .collect();
+    if negative
+        || region.region_offset != 0
+        || list.entries.iter().any(|entry| entry.len() != width)
+    {
+        list.entries = std::sync::Arc::new(
+            list.entries
+                .iter()
+                .filter_map(|entry| {
+                    project_read_slice(entry, region.region_offset as usize, width, negative)
+                })
+                .collect(),
+        );
+    }
     list
 }
 
@@ -167,6 +175,10 @@ pub struct RegionObservation {
 
 #[derive(Debug, Serialize)]
 pub struct ReadObservation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motif: Option<crate::motif::Observation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_search: Option<crate::library_search::LibraryObservation>,
     pub structure_pattern_id: String,
     pub structure_pattern: crate::structure::ReadStructure,
     pub patterns: Vec<crate::patterns::Pattern>,
@@ -213,8 +225,9 @@ impl ReadEvaluator {
             .map(|region| {
                 Ok(match region.region.sequence_type.as_str() {
                     "fixed" => Constraint::Fixed(
-                        project_sequence_to_read(
+                        project_read_slice(
                             &region.region.sequence,
+                            region.region_offset as usize,
                             (region.stop - region.start) as usize,
                             negative,
                         )
@@ -225,15 +238,7 @@ impl ReadEvaluator {
                             )
                         })?,
                     ),
-                    "onlist" => Constraint::Onlist(project_onlist_to_region(
-                        load_onlist(
-                            input.spec_base.as_deref(),
-                            &region.region,
-                            &input.remote_access,
-                        )?,
-                        region,
-                        negative,
-                    )),
+                    "onlist" => Constraint::Onlist(input.projected_onlist(region)?.1),
                     _ => Constraint::Unconstrained,
                 })
             })
@@ -348,6 +353,8 @@ impl ReadEvaluator {
         );
         let patterns = crate::patterns::interpret(&structure_pattern.regions, record.len());
         ReadObservation {
+            motif: None,
+            library_search: None,
             structure_pattern_id: structure_pattern.id(),
             structure_pattern,
             patterns,

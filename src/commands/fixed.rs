@@ -5,8 +5,8 @@ use crate::report::{
 };
 use crate::scan::{run_collector, FastqCollector, FastqRecord};
 use crate::sequence::{
-    complement_sequence, format_signed_offset, project_library_sequence,
-    reverse_complement_sequence, reverse_sequence,
+    complement_sequence, format_signed_offset, project_library_slice, reverse_complement_sequence,
+    reverse_sequence,
 };
 use crate::CommonMetricArgs;
 use anyhow::{anyhow, Result};
@@ -451,7 +451,12 @@ fn projected_fixed_sequence(
     negative_strand: bool,
 ) -> Option<String> {
     let projected_len = usize::try_from(region.stop - region.start).ok()?;
-    project_library_sequence(&region.region.sequence, projected_len, negative_strand)
+    project_library_slice(
+        &region.region.sequence,
+        region.region_offset as usize,
+        projected_len,
+        negative_strand,
+    )
 }
 
 fn update_orientation_counts(

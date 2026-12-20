@@ -133,7 +133,7 @@ impl AuthRegistry {
                 password_present: env::var_os(&profile.password_env).is_some(),
             });
         Ok(ResolvedProfileSummary {
-            url: url.to_string(),
+            url: source_label(url),
             host,
             profile,
         })
@@ -281,52 +281,56 @@ impl RemoteAccess {
     where
         F: FnOnce(Box<dyn IoRead>) -> Result<T>,
     {
+        let label = source_label(url);
+        let response = self
+            .request(url)?
+            .send()
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("failed to send HTTP request for '{label}'"))?;
+        let status = response.status();
+        if !status.is_success() {
+            // Server bodies can echo signed locators, including on redirects.
+            bail!("HTTP {status} while reading '{label}'");
+        }
+        read_fn(Box::new(response)).with_context(|| format!("failed to read '{label}'"))
+    }
+
+    fn request(&self, url: &str) -> Result<reqwest::blocking::RequestBuilder> {
         let url = reqwest::Url::parse(url).context("invalid remote URL")?;
+        if !url.username().is_empty() || url.password().is_some() {
+            bail!("embedded URL credentials are not supported; use an HTTPS auth profile");
+        }
         let credentials = self
             .registry
             .resolve_credentials(url.as_str(), self.selected_profile.as_deref())?;
-
+        if credentials.is_some() && url.scheme() != "https" {
+            bail!("authentication requires HTTPS");
+        }
         let client = Client::builder()
             .user_agent(REMOTE_USER_AGENT)
-            .build()
-            .with_context(|| format!("failed to build HTTP client for '{}'", url))?;
-
-        let mut request = client.get(url.clone());
+            .https_only(url.scheme() == "https")
+            .referer(false)
+            .build()?;
+        let mut request = client.get(url);
         if let Some(credentials) = credentials {
             request = request.basic_auth(credentials.username, Some(credentials.password));
         }
-
-        let response = request
-            .send()
-            .with_context(|| format!("failed to send HTTP request for '{}'", url))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().unwrap_or_default();
-            let body = body.trim();
-            if body.is_empty() {
-                bail!("HTTP {} while reading '{}'", status, url);
-            }
-            bail!(
-                "HTTP {} while reading '{}': {}",
-                status,
-                url,
-                summarize_http_body(body)
-            );
-        }
-
-        read_fn(Box::new(response)).with_context(|| format!("failed to read '{}'", url))
+        Ok(request)
     }
 }
 
-fn summarize_http_body(body: &str) -> String {
-    let compact = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    let limit = 200;
-    if compact.chars().count() <= limit {
-        compact
-    } else {
-        format!("{}...", compact.chars().take(limit).collect::<String>())
+pub(crate) fn source_label(source: &str) -> String {
+    if !seqspec::utils::is_remote_source(source) {
+        return source.to_owned();
     }
+    let Ok(mut url) = reqwest::Url::parse(source) else {
+        return "[invalid remote URL]".into();
+    };
+    url.set_query(None);
+    url.set_fragment(None);
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.to_string()
 }
 
 pub fn init_profile(profile_name: &str, profile: AuthProfile) -> Result<InitProfileOutput> {
@@ -544,7 +548,7 @@ password_env = "IGVF_ACCESS_KEY_SECRET"
     }
 
     #[test]
-    fn test_remote_access_sends_basic_auth() {
+    fn test_remote_access_sends_basic_auth_only_over_https() {
         let _guard = test_env_lock()
             .lock()
             .unwrap_or_else(|err| err.into_inner());
@@ -570,45 +574,21 @@ password_env = "SEQCHECK_TEST_PASS"
         env::set_var(AUTH_CONFIG_ENV, &path);
         env::set_var("SEQCHECK_TEST_USER", "alice");
         env::set_var("SEQCHECK_TEST_PASS", "secret");
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buffer = [0_u8; 4096];
-            let size = stream.read(&mut buffer).unwrap();
-            let request = String::from_utf8_lossy(&buffer[..size]).to_ascii_lowercase();
-            let authorized = request.contains("authorization: basic ywxpy2u6c2vjcmv0");
-            let (status, body) = if authorized {
-                ("200 OK", "AAAA\nCCCC\n")
-            } else {
-                ("401 Unauthorized", "missing auth\n")
-            };
-            let response = format!(
-                "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                status,
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-        });
-
         let access = RemoteAccess::load(Some("local")).unwrap();
-        let text = access
-            .with_reader(&format!("http://{}/barcodes.txt", addr), |mut reader| {
-                let mut text = String::new();
-                reader.read_to_string(&mut text)?;
-                Ok(text)
-            })
+        let secure = access
+            .request("https://127.0.0.1/barcodes.txt")
+            .unwrap()
+            .build()
             .unwrap();
-
+        let insecure = access
+            .request("http://127.0.0.1/barcodes.txt?secret=private")
+            .unwrap_err();
         env::remove_var(AUTH_CONFIG_ENV);
         env::remove_var("SEQCHECK_TEST_USER");
         env::remove_var("SEQCHECK_TEST_PASS");
-
-        server.join().unwrap();
-
-        assert_eq!(text, "AAAA\nCCCC\n");
+        assert!(secure.headers().contains_key("authorization"));
+        assert!(insecure.to_string().contains("HTTPS"));
+        assert!(!insecure.to_string().contains("private"));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -675,16 +655,15 @@ password_env = "SEQCHECK_TEST_PASS"
     }
 
     #[test]
-    fn test_summarize_http_body_compacts_and_truncates() {
-        let summary = summarize_http_body("one   two\nthree ".repeat(80).as_str());
-
-        assert!(summary.starts_with("one two three"));
-        assert!(summary.ends_with("..."));
-        assert!(summary.len() <= 203);
+    fn source_labels_omit_credentials_queries_and_fragments() {
         assert_eq!(
-            summarize_http_body(&format!("{}\u{00e9}\u{00e9}", "x".repeat(199))),
-            format!("{}\u{00e9}...", "x".repeat(199))
+            source_label("https://alice:secret@example.org/file?token=123#abc"),
+            "https://example.org/file"
         );
+        assert_eq!(source_label("file?literal"), "file?literal");
+        assert!(RemoteAccess::anonymous()
+            .request("http://alice:secret@example.org/file")
+            .is_err());
     }
 
     #[test]

@@ -179,6 +179,16 @@ impl Knowledge {
                         r.catalogs.iter().all(|k| hashes.contains(k)),
                         "template references unknown catalog"
                     );
+                    for catalog in catalogs.iter().filter(|c| r.catalogs.contains(&c.sha256)) {
+                        ensure!(
+                            (r.min_len..=r.max_len).contains(&catalog.width),
+                            "template '{}' catalog width {} outside declared region length {}..={}",
+                            template.id,
+                            catalog.width,
+                            r.min_len,
+                            r.max_len
+                        );
+                    }
                 }
             }
         }

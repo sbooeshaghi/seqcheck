@@ -1,7 +1,6 @@
 use crate::context::ResolvedInput;
 use anyhow::{bail, Context, Result};
 use seqspec::region::RegionCoordinate;
-use seqspec::utils::is_remote_source;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 
@@ -106,15 +105,7 @@ pub fn scan_read_tuples<F>(
 where
     F: FnMut(&[FastqRecord<'_>]) -> Result<()>,
 {
-    if inputs.is_empty() {
-        bail!("no FASTQ inputs supplied");
-    }
-    let mut read_ids = std::collections::HashSet::new();
-    for input in inputs {
-        if !read_ids.insert(&input.read.read_id) {
-            bail!("tuple inputs must represent distinct read objects; multiple files for '{}' require independent processing", input.read.read_id);
-        }
-    }
+    crate::tuples::validate(inputs)?;
     let mut readers = inputs.iter().map(open_fastq).collect::<Result<Vec<_>>>()?;
     let mut count = 0;
     while n_reads == 0 || count < n_reads {
@@ -188,10 +179,8 @@ pub(crate) fn open_fastq(input: &ResolvedInput) -> Result<FastqReader> {
         reader.sample = Some(sample.clone());
         return Ok(reader);
     }
-    if is_remote_source(&input.input_source) {
-        input
-            .remote_access
-            .with_reader(&input.input_source, FastqReader::new)
+    if let Some(url) = &input.remote_url {
+        input.remote_access.with_reader(url, FastqReader::new)
     } else {
         FastqReader::new(Box::new(File::open(&input.input_path)?))
     }

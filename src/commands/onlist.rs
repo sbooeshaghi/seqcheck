@@ -1,8 +1,8 @@
 use super::localization::LocalizationCounts;
-use crate::context::{filter_regions_by_sequence_type, load_onlist, LoadedInputs, LoadedOnlist};
+use crate::context::{filter_regions_by_sequence_type, LoadedInputs, LoadedOnlist};
 #[cfg(test)]
 use crate::measure::find_all_onlist_hits;
-use crate::measure::project_onlist_to_region;
+use crate::onlist_distance::{Distance, DistanceArgs, DistanceDiagnostics};
 use crate::report::{
     input_check_result, top_sequences, AssessmentType, AtomicResult, Report, ResultBuilder,
 };
@@ -17,11 +17,14 @@ const TOP_SEQUENCE_LIMIT: usize = 10;
 #[derive(Debug, clap::Args)]
 pub struct OnlistArgs {
     #[command(flatten)]
+    pub diagnostic: DistanceArgs,
+    #[command(flatten)]
     pub common: CommonMetricArgs,
 }
 
 #[derive(Debug, Clone, Default)]
 struct OnlistRegionState {
+    distance: Option<DistanceDiagnostics>,
     covered_count: usize,
     short_read_count: usize,
     exact_onlist_count: usize,
@@ -54,21 +57,31 @@ pub fn run(args: &OnlistArgs) -> Result<()> {
         args.common.input.n_reads,
     );
     report.results.push(input_check_result(&loaded.input_check));
-    report
-        .results
-        .extend(collect_results(&loaded, args.common.input.n_reads)?);
+    report.results.extend(collect_results_with_distance(
+        &loaded,
+        args.common.input.n_reads,
+        args.diagnostic.distance,
+    )?);
 
     args.common.write_report(&report)
 }
 
 pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<AtomicResult>> {
+    collect_results_with_distance(loaded, n_reads, None)
+}
+
+fn collect_results_with_distance(
+    loaded: &LoadedInputs,
+    n_reads: usize,
+    distance: Option<Distance>,
+) -> Result<Vec<AtomicResult>> {
     let mut results = Vec::new();
 
     for input in &loaded.inputs {
         results.extend(run_collector(
             input,
             n_reads,
-            OnlistCollector::new(input, &loaded.remote_access)?,
+            OnlistCollector::new(input, distance)?,
         )?);
     }
 
@@ -78,33 +91,23 @@ pub fn collect_results(loaded: &LoadedInputs, n_reads: usize) -> Result<Vec<Atom
 impl OnlistCollector {
     pub(crate) fn new(
         input: &crate::context::ResolvedInput,
-        remote_access: &crate::auth::RemoteAccess,
+        distance: Option<Distance>,
     ) -> Result<Self> {
-        let negative_strand = input.read.strand == "neg";
         let regions = filter_regions_by_sequence_type(input, "onlist");
         let loads = regions
             .iter()
             .map(|region| {
-                let loaded_onlist = load_onlist(
-                    input.spec_base.as_deref(),
-                    &region.region,
-                    remote_access,
-                )
+                let (source_entry_count, loaded_onlist) = input.projected_onlist(region)
                 .with_context(|| {
                     format!(
                         "cannot load onlist for region '{}'; validate the resource with `seqspec check`",
                         region.region.region_id
                     )
                 })?;
-                let source_entry_count = loaded_onlist.entries.len();
                 Ok(OnlistRegionLoad {
                     source: loaded_onlist.source.clone(),
                     source_entry_count,
-                    loaded_onlist: project_onlist_to_region(
-                        loaded_onlist,
-                        region,
-                        negative_strand,
-                    ),
+                    loaded_onlist,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -112,7 +115,14 @@ impl OnlistCollector {
         Ok(Self {
             file_id: input.file_id(),
             read_id: input.read.read_id.clone(),
-            state: vec![OnlistRegionState::default(); regions.len()],
+            state: regions
+                .iter()
+                .map(|region| OnlistRegionState {
+                    distance: distance
+                        .map(|settings| DistanceDiagnostics::new(settings, region.start as usize)),
+                    ..Default::default()
+                })
+                .collect(),
             regions,
             loads,
         })
@@ -148,6 +158,13 @@ impl OnlistCollector {
             );
             match evidence.observed {
                 Some(observed) => {
+                    if let Some(diagnostic) = &mut self.state[idx].distance {
+                        diagnostic.observe(
+                            &observed,
+                            &record.quality[region.start as usize..region.stop as usize],
+                            &self.loads[idx].loaded_onlist.entries,
+                        );
+                    }
                     self.state[idx].covered_count += 1;
                     if evidence.matches == Some(true) {
                         self.state[idx].exact_onlist_count += 1;
@@ -415,13 +432,17 @@ fn build_onlist_result(
     }
 
     state.localization.append_orientation_metrics(&mut result);
+    if let Some(diagnostic) = &state.distance {
+        diagnostic.append(&mut result);
+    }
     result.build()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{find_all_onlist_hits, project_onlist_to_region};
+    use super::find_all_onlist_hits;
     use crate::context::LoadedOnlist;
+    use crate::measure::project_onlist_to_region;
     use seqspec::region::{Region, RegionCoordinate};
     use std::collections::HashSet;
 
@@ -450,13 +471,13 @@ mod tests {
         let coordinate = RegionCoordinate::new(region, 0, 1);
         let loaded = LoadedOnlist {
             source: "barcodes.txt".to_string(),
-            entries: HashSet::from(["AA".to_string(), "AC".to_string(), "TG".to_string()]),
+            entries: HashSet::from(["AA".to_string(), "AC".to_string(), "TG".to_string()]).into(),
         };
 
         let projected = project_onlist_to_region(loaded, &coordinate, false);
 
         assert_eq!(
-            projected.entries,
+            *projected.entries,
             HashSet::from(["A".to_string(), "T".to_string()])
         );
     }
@@ -477,13 +498,13 @@ mod tests {
         let coordinate = RegionCoordinate::new(region, 0, 2);
         let loaded = LoadedOnlist {
             source: "barcodes.txt".to_string(),
-            entries: HashSet::from(["AAGT".to_string(), "CCCC".to_string()]),
+            entries: HashSet::from(["AAGT".to_string(), "CCCC".to_string()]).into(),
         };
 
         let projected = project_onlist_to_region(loaded, &coordinate, true);
 
         assert_eq!(
-            projected.entries,
+            *projected.entries,
             HashSet::from(["AC".to_string(), "GG".to_string()])
         );
     }

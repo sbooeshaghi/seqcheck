@@ -1,10 +1,9 @@
 use crate::auth::RemoteAccess;
-use crate::context;
 use crate::report::OutputFormat;
 use anyhow::Result;
 use clap::Args;
 use serde::Serialize;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
@@ -43,7 +42,16 @@ struct VersionReport {
 
 pub fn run(args: &VersionArgs) -> Result<()> {
     let remote_access = RemoteAccess::load(args.auth_profile.as_deref())?;
-    let spec = context::load_spec_raw(&args.spec, &remote_access)?;
+    let bytes = if seqspec::utils::is_remote_source(&args.spec) {
+        remote_access.with_reader(&args.spec, |mut reader| {
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data)?;
+            Ok(data)
+        })?
+    } else {
+        std::fs::read(&args.spec)?
+    };
+    let spec = seqspec::utils::spec_header(&bytes)?;
     let report = VersionReport {
         seqcheck_version: env!("CARGO_PKG_VERSION").to_string(),
         seqspec_file_version: spec.seqspec_version.clone(),

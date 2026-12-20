@@ -11,6 +11,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read as IoRead;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExpectedRegion {
@@ -58,17 +59,12 @@ pub struct InputCheck {
     pub indeterminate_regions: BTreeMap<String, Vec<IndeterminateRegion>>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct IndeterminateRegion {
-    pub region_id: String,
-    pub start_min: i64,
-    pub start_max: i64,
-    pub stop_min: i64,
-    pub stop_max: i64,
-}
+pub use seqspec::utils::IndeterminateRegion;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedInput {
+    resources: Arc<Mutex<OnlistCache>>,
+    pub(crate) remote_url: Option<String>,
     pub sample: Option<std::sync::Arc<crate::sampling::ReadSample>>,
     pub input_source: String,
     pub input_path: PathBuf,
@@ -85,7 +81,15 @@ pub struct ResolvedInput {
 #[derive(Debug, Clone)]
 pub struct LoadedOnlist {
     pub source: String,
-    pub entries: HashSet<String>,
+    pub entries: Arc<HashSet<String>>,
+}
+
+// One validated spec and modality per run. Different regions can select different
+// columns of the same file. Read orientation and truncation affect only projection.
+#[derive(Debug, Default)]
+struct OnlistCache {
+    original: BTreeMap<String, LoadedOnlist>,
+    projected: BTreeMap<(String, i64, i64, bool), LoadedOnlist>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +101,45 @@ struct Candidate {
 }
 
 impl ResolvedInput {
+    pub(crate) fn onlist(&self, region: &Region) -> Result<LoadedOnlist> {
+        let mut resources = self
+            .resources
+            .lock()
+            .map_err(|_| anyhow!("onlist cache unavailable"))?;
+        if let Some(list) = resources.original.get(&region.region_id) {
+            return Ok(list.clone());
+        }
+        let list = load_onlist(self.spec_base.as_deref(), region, &self.remote_access)?;
+        resources
+            .original
+            .insert(region.region_id.clone(), list.clone());
+        Ok(list)
+    }
+
+    pub(crate) fn projected_onlist(
+        &self,
+        region: &RegionCoordinate,
+    ) -> Result<(usize, LoadedOnlist)> {
+        let list = self.onlist(&region.region)?;
+        let count = list.entries.len();
+        let negative = self.read.strand == "neg";
+        let key = (
+            region.region.region_id.clone(),
+            region.region_offset,
+            region.stop - region.start,
+            negative,
+        );
+        let mut resources = self
+            .resources
+            .lock()
+            .map_err(|_| anyhow!("onlist cache unavailable"))?;
+        let projected = resources
+            .projected
+            .entry(key)
+            .or_insert_with(|| crate::measure::project_onlist_to_region(list, region, negative));
+        Ok((count, projected.clone()))
+    }
+
     pub fn file_id(&self) -> String {
         self.matched_file
             .as_ref()
@@ -137,7 +180,8 @@ impl ResolvedInput {
 
 pub fn load_spec(spec_source: &str, remote_access: &RemoteAccess) -> Result<Assay> {
     let raw_spec = load_spec_raw(spec_source, remote_access)?;
-    let allow_legacy_metadata = raw_spec.seqspec_version.as_deref() != Some("0.5.0");
+    let allow_legacy_metadata =
+        !matches!(raw_spec.seqspec_version.as_deref(), Some("0.5.0" | "0.6.0"));
     let spec = normalize_spec_version(raw_spec)?;
     validate_spec_for_seqcheck(&spec, allow_legacy_metadata)?;
     Ok(spec)
@@ -170,9 +214,9 @@ fn normalize_spec_version(spec: Assay) -> Result<Assay> {
         "0.0.0" | "0.1.0" | "0.1.1" | "0.2.0" | "0.3.0" | "0.4.0" => {
             seqspec::seqspec_upgrade::seqspec_upgrade(spec, &version)
         }
-        "0.5.0" => spec,
+        "0.5.0" | "0.6.0" => spec,
         _ => bail!(
-            "unsupported seqspec_version '{}'; seqcheck supports seqspec versions through 0.5.0",
+            "unsupported seqspec_version '{}'; seqcheck supports seqspec versions through 0.6.0",
             version
         ),
     };
@@ -221,10 +265,20 @@ pub fn load_resolved_inputs(
     let spec = load_spec(spec_source, &remote_access)?;
     let spec_base = seqspec::utils::spec_base_from_source(spec_source);
     let expected_files = expected_files_for_modality(&spec, modality)?;
+    let resources = Arc::new(Mutex::new(OnlistCache::default()));
 
     let inputs = fastqs
         .iter()
-        .map(|fastq| resolve_input(&spec, modality, spec_base.as_deref(), fastq, &remote_access))
+        .map(|fastq| {
+            resolve_input(
+                &spec,
+                modality,
+                spec_base.as_deref(),
+                fastq,
+                &remote_access,
+                resources.clone(),
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
 
     ensure_unique_matches(&inputs)?;
@@ -233,7 +287,7 @@ pub fn load_resolved_inputs(
 
     Ok(LoadedInputs {
         spec_source: if seqspec::utils::is_remote_source(spec_source) {
-            spec_source.to_string()
+            crate::auth::source_label(spec_source)
         } else {
             std::env::current_dir()?
                 .join(spec_source)
@@ -302,12 +356,13 @@ pub fn load_onlist(
         .as_ref()
         .with_context(|| format!("region '{}' has no onlist", region.region_id))?;
     let source = onlist_source(spec_base, onlist)?;
+    let label = crate::auth::source_label(&source);
 
     let entries = match onlist.urltype.as_str() {
         "local" => read_onlist_entries(std::fs::File::open(&source)?, region)
             .with_context(|| format!("failed to read onlist '{}'", source))?,
         "http" | "https" | "ftp" => read_remote_onlist_entries(remote_access, region, &source)
-            .with_context(|| format!("failed to stream remote onlist '{}'", source))?,
+            .with_context(|| format!("failed to stream remote onlist '{}'", label))?,
         other => bail!(
             "unsupported onlist urltype '{}' for region '{}'",
             other,
@@ -315,10 +370,13 @@ pub fn load_onlist(
         ),
     };
     if entries.is_empty() {
-        bail!("onlist '{}' contains no sequence entries", source);
+        bail!("onlist '{}' contains no sequence entries", label);
     }
 
-    Ok(LoadedOnlist { source, entries })
+    Ok(LoadedOnlist {
+        source: label,
+        entries: Arc::new(entries),
+    })
 }
 
 fn resolve_input(
@@ -327,6 +385,7 @@ fn resolve_input(
     spec_base: Option<&Path>,
     input_source: &str,
     remote_access: &RemoteAccess,
+    resources: Arc<Mutex<OnlistCache>>,
 ) -> Result<ResolvedInput> {
     let input_path = if seqspec::utils::is_remote_source(input_source) {
         PathBuf::from(input_source_basename(input_source)?)
@@ -345,11 +404,15 @@ fn resolve_input(
         seqspec::utils::map_read_id_to_regions(spec, modality, &candidate.read.read_id)
             .map_err(|err| anyhow!("failed to map read '{}': {}", candidate.read.read_id, err))?;
     let (coordinates, indeterminate_regions) =
-        project_exact_regions(regions, candidate.read.max_len)?;
+        seqspec::utils::project_read_regions(&candidate.read, regions)
+            .map_err(anyhow::Error::msg)?;
 
     Ok(ResolvedInput {
+        resources,
         sample: None,
-        input_source: input_source.to_string(),
+        input_source: crate::auth::source_label(input_source),
+        remote_url: seqspec::utils::is_remote_source(input_source)
+            .then(|| input_source.to_string()),
         input_path,
         read: candidate.read,
         matched_file: candidate.matched_file,
@@ -362,48 +425,6 @@ fn resolve_input(
     })
 }
 
-// A maximum-length drawing is not an exact extraction window. Keep only
-// intervals whose endpoints are unchanged across all declared region lengths.
-fn project_exact_regions(
-    regions: Vec<Region>,
-    read_length: i64,
-) -> Result<(Vec<RegionCoordinate>, Vec<IndeterminateRegion>)> {
-    let (mut start_min, mut start_max) = (0i64, 0i64);
-    let mut exact = Vec::new();
-    let mut indeterminate = Vec::new();
-    for region in regions {
-        if start_min >= read_length {
-            break;
-        }
-        let stop_min = start_min
-            .checked_add(region.min_len)
-            .context("region coordinate overflow")?;
-        let stop_max = start_max
-            .checked_add(region.max_len)
-            .context("region coordinate overflow")?;
-        if region.max_len > 0 {
-            if start_min == start_max && stop_min.min(read_length) == stop_max.min(read_length) {
-                exact.push(RegionCoordinate::new(
-                    region,
-                    start_min,
-                    stop_max.min(read_length),
-                ));
-            } else {
-                indeterminate.push(IndeterminateRegion {
-                    region_id: region.region_id,
-                    start_min,
-                    start_max: start_max.min(read_length),
-                    stop_min: stop_min.min(read_length),
-                    stop_max: stop_max.min(read_length),
-                });
-            }
-        }
-        start_min = stop_min;
-        start_max = stop_max;
-    }
-    Ok((exact, indeterminate))
-}
-
 pub(crate) fn input_source_basename(input_source: &str) -> Result<String> {
     if seqspec::utils::is_remote_source(input_source) {
         let trimmed = input_source
@@ -412,7 +433,10 @@ pub(crate) fn input_source_basename(input_source: &str) -> Result<String> {
             .unwrap_or(input_source);
         let basename = trimmed.rsplit('/').next().unwrap_or_default().to_string();
         if basename.is_empty() {
-            bail!("remote FASTQ URL has no basename: {}", input_source);
+            bail!(
+                "remote FASTQ URL has no basename: {}",
+                crate::auth::source_label(input_source)
+            );
         }
         Ok(basename)
     } else {
@@ -628,7 +652,10 @@ fn build_input_check(
     InputCheck {
         sampling: Vec::new(),
         expected_files,
-        supplied_inputs: fastqs.to_vec(),
+        supplied_inputs: fastqs
+            .iter()
+            .map(|f| crate::auth::source_label(f))
+            .collect(),
         matched_inputs,
         missing_expected_files,
         indeterminate_regions: inputs
@@ -1151,6 +1178,52 @@ mod tests {
     }
 
     #[test]
+    fn onlists_share_source_but_not_incompatible_projections() {
+        let _guard = crate::auth::test_env_lock()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let loaded = load_resolved_inputs(
+            "tests/fixtures/synthetic/spec_0_5.yaml",
+            "rna",
+            &["tests/fixtures/synthetic/fastqs/synthetic_R1.fastq".to_owned()],
+            1,
+            None,
+        )
+        .unwrap();
+        let input = &loaded.inputs[0];
+        let region = filter_regions_by_sequence_type(input, "onlist").remove(0);
+        let source = input.onlist(&region.region).unwrap();
+        let (_, full) = input.projected_onlist(&region).unwrap();
+        assert!(Arc::ptr_eq(&source.entries, &full.entries));
+        let mut short = region.clone();
+        short.stop = short.start + 2;
+        let (_, projected) = input.projected_onlist(&short).unwrap();
+        assert!(!Arc::ptr_eq(&projected.entries, &full.entries));
+        let mut mate = input.clone();
+        let (_, reused) = mate.projected_onlist(&short).unwrap();
+        assert!(Arc::ptr_eq(&projected.entries, &reused.entries));
+        let mut shifted = short.clone();
+        shifted.region_offset = 1;
+        let (_, middle) = mate.projected_onlist(&shifted).unwrap();
+        assert!(!Arc::ptr_eq(&middle.entries, &projected.entries));
+        assert_eq!(
+            *middle.entries,
+            HashSet::from(["CG".to_owned(), "GC".to_owned()])
+        );
+        assert_eq!(
+            *projected.entries,
+            HashSet::from(["AC".to_owned(), "TG".to_owned()])
+        );
+        mate.read.strand = "neg".into();
+        let (_, flipped) = mate.projected_onlist(&short).unwrap();
+        assert!(!Arc::ptr_eq(&flipped.entries, &projected.entries));
+        assert!(Arc::ptr_eq(
+            &mate.onlist(&region.region).unwrap().entries,
+            &source.entries
+        ));
+    }
+
+    #[test]
     fn test_load_onlist_reads_first_column() {
         let root = std::env::temp_dir().join(format!(
             "seqcheck-test-{}-{}",
@@ -1628,14 +1701,27 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
 
         let spec_url = format!("http://{}/spec.yaml", addr);
         let fastq_url = format!("http://{}/R1.fastq.gz", addr);
-        let loaded =
-            load_resolved_inputs(&spec_url, "rna", std::slice::from_ref(&fastq_url), 1, None)
-                .unwrap();
+        let loaded = load_resolved_inputs(
+            &format!("{spec_url}?signature=hidden"),
+            "rna",
+            &[format!("{fastq_url}?signature=hidden")],
+            1,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(loaded.spec_source, spec_url);
         assert_eq!(loaded.input_check.supplied_inputs, vec![fastq_url.clone()]);
         assert_eq!(loaded.inputs.len(), 1);
         assert_eq!(loaded.inputs[0].input_source, fastq_url);
+        assert!(loaded.inputs[0]
+            .remote_url
+            .as_ref()
+            .unwrap()
+            .ends_with("?signature=hidden"));
+        assert!(!serde_json::to_string(&loaded.input_check)
+            .unwrap()
+            .contains("hidden"));
         assert!(loaded.inputs[0].spec_base.is_none());
         let sampled = crate::scan::scan_fastq_records(&loaded.inputs[0], 1, |_| Ok(())).unwrap();
         assert_eq!(sampled, 1);
@@ -1654,6 +1740,8 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
             8,
         );
         let input = ResolvedInput {
+            resources: Default::default(),
+            remote_url: None,
             sample: None,
             input_source: "R1.fastq.gz".to_string(),
             input_path: PathBuf::from("R1.fastq.gz"),

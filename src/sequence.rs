@@ -22,19 +22,30 @@ pub fn project_library_sequence(
     projected_len: usize,
     negative_strand: bool,
 ) -> Option<String> {
-    let sequence = sequence.to_ascii_uppercase();
-    if projected_len > sequence.len() {
+    project_library_slice(sequence, 0, projected_len, negative_strand)
+}
+
+// The offset counts from the sequenced end; the returned slice is still
+// in the library orientation until the caller applies the strand.
+pub(crate) fn project_library_slice(
+    sequence: &str,
+    offset: usize,
+    projected_len: usize,
+    negative_strand: bool,
+) -> Option<String> {
+    let end = offset.checked_add(projected_len)?;
+    if end > sequence.len() {
         return None;
     }
 
     let start = if negative_strand {
-        sequence.len() - projected_len
+        sequence.len() - end
     } else {
-        0
+        offset
     };
     sequence
         .get(start..start + projected_len)
-        .map(str::to_string)
+        .map(str::to_ascii_uppercase)
 }
 
 pub fn project_sequence_to_read(
@@ -42,7 +53,16 @@ pub fn project_sequence_to_read(
     projected_len: usize,
     negative_strand: bool,
 ) -> Option<String> {
-    let projected = project_library_sequence(sequence, projected_len, negative_strand)?;
+    project_read_slice(sequence, 0, projected_len, negative_strand)
+}
+
+pub(crate) fn project_read_slice(
+    sequence: &str,
+    offset: usize,
+    projected_len: usize,
+    negative_strand: bool,
+) -> Option<String> {
+    let projected = project_library_slice(sequence, offset, projected_len, negative_strand)?;
     if negative_strand {
         Some(reverse_complement_sequence(&projected))
     } else {

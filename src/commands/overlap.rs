@@ -70,6 +70,7 @@ impl LibraryInterval {
 struct ReadProjection {
     read_id: String,
     strand: String,
+    primer_boundary: i64,
     interval: LibraryInterval,
 }
 
@@ -163,7 +164,7 @@ pub(crate) fn collect_results(
         for right_index in left_index + 1..loaded.inputs.len() {
             let left = &loaded.inputs[left_index];
             let right = &loaded.inputs[right_index];
-            if left.read.read_id == right.read.read_id || !files_are_paired(left, right) {
+            if !crate::tuples::files_are_paired(left, right) {
                 continue;
             }
             paired_input_count += 1;
@@ -269,23 +270,6 @@ impl OverlapPolicy {
     }
 }
 
-fn files_are_paired(left: &ResolvedInput, right: &ResolvedInput) -> bool {
-    match (file_ordinal(left), file_ordinal(right)) {
-        (Some(left_ordinal), Some(right_ordinal)) => left_ordinal == right_ordinal,
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-fn file_ordinal(input: &ResolvedInput) -> Option<usize> {
-    let file_id = &input.matched_file.as_ref()?.file_id;
-    input
-        .read
-        .files
-        .iter()
-        .position(|file| &file.file_id == file_id)
-}
-
 fn pair_overlap_geometry(
     spec: &seqspec::assay::Assay,
     modality: &str,
@@ -349,8 +333,8 @@ fn indeterminate_disjoint_overlap(
     } else {
         return None;
     };
-    let left_anchor = read_anchor(&left_read);
-    let right_anchor = read_anchor(&right_read);
+    let left_anchor = left_read.primer_boundary;
+    let right_anchor = right_read.primer_boundary;
     let anchor_span = LibraryInterval {
         start: left_anchor.min(right_anchor),
         stop: left_anchor.max(right_anchor),
@@ -380,14 +364,6 @@ fn indeterminate_disjoint_overlap(
         maximum_length_contraction,
         variable_length_regions,
     })
-}
-
-fn read_anchor(read: &ReadProjection) -> i64 {
-    if read.strand == "neg" {
-        read.interval.stop
-    } else {
-        read.interval.start
-    }
 }
 
 fn build_indeterminate_pair_result(
@@ -478,11 +454,11 @@ fn path_to_shared_region(read: &ReadProjection, shared: LibraryInterval) -> Libr
     if read.strand == "neg" {
         LibraryInterval {
             start: shared.start,
-            stop: read.interval.stop,
+            stop: read.primer_boundary,
         }
     } else {
         LibraryInterval {
-            start: read.interval.start,
+            start: read.primer_boundary,
             stop: shared.stop,
         }
     }
@@ -501,21 +477,19 @@ fn project_read(library: &Region, read: &Read) -> Result<ReadProjection> {
             )
         })?;
 
-    let interval = match read.strand.as_str() {
-        "pos" => LibraryInterval {
-            start: primer.stop,
-            stop: primer.stop + read.max_len,
-        },
-        "neg" => LibraryInterval {
-            start: primer.start - read.max_len,
-            stop: primer.start,
-        },
-        strand => bail!("read '{}' has unsupported strand '{strand}'", read.read_id),
-    };
+    let (start, stop) = read
+        .window(primer.start, primer.stop)
+        .map_err(anyhow::Error::msg)?;
+    let interval = LibraryInterval { start, stop };
 
     Ok(ReadProjection {
         read_id: read.read_id.clone(),
         strand: read.strand.clone(),
+        primer_boundary: if read.strand == "neg" {
+            primer.start
+        } else {
+            primer.stop
+        },
         interval,
     })
 }
@@ -1091,8 +1065,30 @@ mod tests {
         ReadProjection {
             read_id: "read".to_string(),
             strand: strand.to_string(),
+            primer_boundary: if strand == "neg" { 10 } else { 4 },
             interval: LibraryInterval { start: 4, stop: 10 },
         }
+    }
+
+    #[test]
+    fn offset_changes_the_observation_but_not_the_path_from_the_primer() {
+        let spec = seqspec::utils::load_spec_path(std::path::Path::new(
+            "tests/fixtures/synthetic/spec_0_5.yaml",
+        ))
+        .unwrap();
+        let lib = &spec.library_spec[0];
+        let mut read = spec.sequence_spec[0].clone();
+        read.max_len = 3;
+        read.offset = 5;
+        let projected = project_read(lib, &read).unwrap();
+        let window = projected.interval;
+        assert_eq!((window.start, window.stop), (9, 12));
+        let mut coordinates = seqspec::utils::project_regions_to_coordinates(lib.get_leaves());
+        coordinates[1].region.min_len = 2;
+        assert_eq!(
+            variable_length_regions_on_paths(&coordinates, &projected, &projected, window),
+            ["barcode"]
+        );
     }
 
     #[test]

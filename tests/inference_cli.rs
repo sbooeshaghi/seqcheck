@@ -163,6 +163,19 @@ fn bad_catalog_checksum_and_short_inputs_do_not_publish_specs() {
 }
 
 #[test]
+fn template_cannot_ignore_an_incompatible_catalog_width() {
+    let f = Fixture::new();
+    let path = f.catalog();
+    let mut pack: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let region = &mut pack["templates"][0]["regions"][0];
+    region["min_len"] = json!(7);
+    region["max_len"] = json!(7);
+    fs::write(&path, serde_json::to_vec(&pack).unwrap()).unwrap();
+    let error = seqcheck::inference::resources::Knowledge::load(&path).unwrap_err();
+    assert!(error.to_string().contains("catalog width 8"));
+}
+
+#[test]
 fn repeated_template_catalog_references_are_rejected() {
     let f = Fixture::new();
     let path = f.catalog();

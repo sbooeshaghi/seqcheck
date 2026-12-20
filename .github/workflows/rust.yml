@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pachterlab/seqspec
-          ref: f4e19a9fcbe8654b7f2289eaff5f7e963ace4acd
+          ref: e04dd1b1a129235864d806b04b7f9e3bb395ab56
           path: seqspec
       - uses: dtolnay/rust-toolchain@stable
         with:

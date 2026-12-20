@@ -58,13 +58,7 @@ pub fn reservoir(loaded: &mut LoadedInputs, n: usize, seed: u64, independent: bo
     if n == 0 {
         return Ok(());
     }
-    let groups = if independent {
-        (0..loaded.inputs.len())
-            .map(|i| vec![i])
-            .collect::<Vec<_>>()
-    } else {
-        vec![(0..loaded.inputs.len()).collect()]
-    };
+    let groups = crate::tuples::groups(loaded, independent)?;
     for group in groups {
         let inputs = group
             .iter()

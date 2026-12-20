@@ -207,12 +207,7 @@ pub fn build_seqspec_lib_data(spec: &Assay, modality: &str) -> Result<SeqspecLib
         .into_iter()
         .filter_map(|read| {
             let primer_span = spans.get(&read.primer_id).copied()?;
-            let read_len = read.max_len.max(0);
-            let (start, end) = if read.strand == "neg" {
-                (primer_span.start - read_len, primer_span.start)
-            } else {
-                (primer_span.end, primer_span.end + read_len)
-            };
+            let (start, end) = read.window(primer_span.start, primer_span.end).ok()?;
 
             Some(SeqspecLibRead {
                 read_id: read.read_id,
@@ -371,7 +366,7 @@ fn onlist_view(onlist: Option<SeqspecOnlist>) -> Option<SeqspecLibOnlist> {
         filename: onlist.filename,
         filetype: onlist.filetype,
         filesize: onlist.filesize,
-        url: onlist.url,
+        url: crate::auth::source_label(&onlist.url),
         urltype: onlist.urltype,
         md5: onlist.md5,
     })
@@ -383,7 +378,7 @@ fn file_view(file: &SeqspecFile) -> SeqspecLibFile {
         filename: file.filename.clone(),
         filetype: file.filetype.clone(),
         filesize: file.filesize,
-        url: file.url.clone(),
+        url: crate::auth::source_label(&file.url),
         urltype: file.urltype.clone(),
         md5: file.md5.clone(),
     }
