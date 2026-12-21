@@ -276,6 +276,19 @@ fn variable_boundaries_are_not_reported_as_read_errors_on_either_strand() {
         ] {
             let report = fixture.report(command);
             let results = report["results"].as_array().unwrap();
+            if matches!(command, "coverage" | "check") {
+                let library = results
+                    .iter()
+                    .find(|r| r["check"] == "library_coverage")
+                    .unwrap();
+                let rows = library["expected"][0]["data"]["value"].as_array().unwrap();
+                let linker = rows
+                    .iter()
+                    .find(|row| row["region_id"] == "linker")
+                    .unwrap();
+                assert_eq!(linker["projection"], "indeterminate");
+                assert!(linker["projected_bases"].is_null());
+            }
             assert!(results[0]["assessment"]
                 .as_array()
                 .unwrap()
@@ -291,6 +304,80 @@ fn variable_boundaries_are_not_reported_as_read_errors_on_either_strand() {
             assert!(!output.status.success());
             assert!(String::from_utf8_lossy(&output.stderr).contains("indeterminate coordinates"));
         }
+    }
+}
+
+#[test]
+fn coverage_separates_short_records_from_unsequenced_regions() {
+    let mut fixture = Fixture::new();
+    fixture.spec["sequence_spec"][0]["min_len"] = json!(6);
+    fixture.spec["sequence_spec"][0]["max_len"] = json!(6);
+    fixture.write(&[("ACGTTT", "IIIIII"), ("ACGTT", "IIIII"), ("ACGT", "IIII")]);
+    for command in ["coverage", "check"] {
+        let report = fixture.report(command);
+        let results = report["results"].as_array().unwrap();
+        let linker = results
+            .iter()
+            .find(|r| r["check"] == "coverage" && r["regions"] == json!(["linker"]))
+            .unwrap();
+        assert_eq!(metric(linker, "full_region_count"), 1);
+        assert_eq!(metric(linker, "partial_region_count"), 1);
+        assert_eq!(metric(linker, "absent_region_count"), 1);
+        assert_eq!(metric(linker, "covered_count"), 1);
+        let library = results
+            .iter()
+            .find(|r| r["check"] == "library_coverage")
+            .unwrap();
+        let rows = library["expected"][0]["data"]["value"].as_array().unwrap();
+        let find = |id: &str| rows.iter().find(|row| row["region_id"] == id).unwrap();
+        assert_eq!(find("linker")["projection"], "full");
+        assert_eq!(find("umi")["projection"], "absent");
+        assert_eq!(find("umi")["projected_bases"], 0);
+        assert_eq!(library["assessment"][0]["type"], "interpretation");
+    }
+}
+
+#[test]
+fn offset_onlist_identity_uses_distinct_sequences_in_read_orientation() {
+    for strand in ["pos", "neg"] {
+        let mut fixture = Fixture::new();
+        let onlist = fixture.root.join("barcodes.txt");
+        fs::write(&onlist, "ACAT\nACAT\nTCAA\nAAGT\n").unwrap();
+        fixture.spec["seqspec_version"] = json!("0.6.0");
+        fixture.spec["library_spec"][0]["regions"][1]["onlist"]["url"] = json!(onlist);
+        if strand == "neg" {
+            fixture.spec["library_spec"][0]["regions"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+            fixture.spec["library_spec"][0]["sequence"] = json!("XXXXXXTTNNNNAAAA");
+        }
+        let read = &mut fixture.spec["sequence_spec"][0];
+        read["strand"] = json!(strand);
+        read["offset"] = json!(1);
+        read["min_len"] = json!(2);
+        read["max_len"] = json!(2);
+        let (shared, unique) = if strand == "pos" {
+            ("CA", "AG")
+        } else {
+            ("TG", "CT")
+        };
+        fixture.write(&[(shared, "II"), (unique, "II"), ("A", "I")]);
+        let report = fixture.report("check");
+        let results = report["results"].as_array().unwrap();
+        let r = results.iter().find(|r| r["check"] == "onlist").unwrap();
+        assert_eq!(metric(r, "onlist_entry_count"), 3);
+        assert_eq!(metric(r, "unique_onlist_count"), 1);
+        assert_eq!(metric(r, "ambiguous_onlist_count"), 1);
+        assert_eq!(metric(r, "ambiguous_onlist_entry_count"), 2);
+        assert_eq!(metric(r, "offlist_count"), 0);
+        assert_eq!(metric(r, "short_read_count"), 1);
+        let barcode = results
+            .iter()
+            .find(|r| r["check"] == "coverage" && r["regions"] == json!(["barcode"]))
+            .unwrap();
+        assert_eq!(metric(barcode, "covered_count"), 2);
+        assert_eq!(metric(barcode, "partial_region_count"), 3);
     }
 }
 

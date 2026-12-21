@@ -1,5 +1,5 @@
 use crate::commands::composition::CompositionCollector;
-use crate::commands::coverage::CoverageCollector;
+use crate::commands::coverage::{self, CoverageCollector};
 use crate::commands::fixed::FixedCollector;
 use crate::commands::length::LengthCollector;
 use crate::commands::onlist::OnlistCollector;
@@ -14,6 +14,12 @@ use anyhow::Result;
 
 #[derive(Debug, clap::Args)]
 pub struct CheckArgs {
+    /// SeqMake relations JSON. Evaluate on synchronized tuples during this scan.
+    #[arg(long)]
+    pub relations: Option<std::path::PathBuf>,
+    /// Named configuration in the relations document.
+    #[arg(long, requires = "relations")]
+    pub config: Option<String>,
     #[command(flatten)]
     pub motifs: crate::motif::MotifOptions,
     #[command(flatten)]
@@ -83,6 +89,12 @@ pub fn run(args: &CheckArgs) -> Result<()> {
         .then(|| crate::library_search::LibraryCatalog::new(&loaded, &args.common.input.modality))
         .transpose()?;
 
+    let evaluator = args
+        .relations
+        .as_deref()
+        .map(|path| crate::relations::Evaluator::new(path, args.config.as_deref(), &loaded))
+        .transpose()?;
+    let mut bundles = Vec::new();
     for input in &loaded.inputs {
         let collector = CheckCollectorBundle::new(
             input,
@@ -97,9 +109,27 @@ pub fn run(args: &CheckArgs) -> Result<()> {
                 )
             }),
         )?;
-        report
-            .results
-            .extend(run_collector(input, args.common.input.n_reads, collector)?);
+        if evaluator.is_some() {
+            bundles.push(collector);
+        } else {
+            report
+                .results
+                .extend(run_collector(input, args.common.input.n_reads, collector)?);
+        }
+    }
+    if let Some(mut evaluator) = evaluator {
+        let n =
+            crate::scan::scan_read_tuples(&loaded.inputs, args.common.input.n_reads, |records| {
+                for (bundle, record) in bundles.iter_mut().zip(records) {
+                    bundle.observe(*record)?;
+                }
+                evaluator.observe(records);
+                Ok(())
+            })?;
+        for bundle in bundles {
+            report.results.extend(bundle.finish(n));
+        }
+        report.results.push(evaluator.finish(&loaded, n));
     }
     report.results.extend(overlap::collect_results(
         &loaded,
@@ -107,6 +137,7 @@ pub fn run(args: &CheckArgs) -> Result<()> {
         args.common.input.n_reads,
         overlap_policy,
     )?);
+    report.results.push(coverage::library_coverage(&loaded)?);
 
     args.common.write_report(&report)
 }

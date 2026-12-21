@@ -1,6 +1,6 @@
 //! Exact per-read evidence shared by aggregate QC and read inspection.
 
-use crate::context::{LoadedOnlist, ResolvedInput};
+use crate::context::{LoadedOnlist, OnlistProjection, ResolvedInput};
 use crate::scan::{extract_region, extract_region_slice, FastqRecord};
 use crate::sequence::{
     find_all_exact_hits, is_concrete_dna, project_read_slice, reverse_complement_sequence,
@@ -8,7 +8,7 @@ use crate::sequence::{
 use anyhow::{anyhow, Result};
 use seqspec::region::RegionCoordinate;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Serialize)]
 pub struct SequenceEvidence {
@@ -71,25 +71,42 @@ pub fn find_all_onlist_hits(sequence: &str, entries: &HashSet<String>, width: us
 }
 
 pub fn project_onlist_to_region(
-    mut list: LoadedOnlist,
+    list: LoadedOnlist,
     region: &RegionCoordinate,
     negative: bool,
 ) -> LoadedOnlist {
+    onlist_projection(list, region, negative).loaded_onlist
+}
+
+pub(crate) fn onlist_projection(
+    mut list: LoadedOnlist,
+    region: &RegionCoordinate,
+    negative: bool,
+) -> OnlistProjection {
+    let source_entry_count = list.entries.len();
+    let mut collisions = HashMap::new();
     let width = (region.stop - region.start) as usize;
     if negative
         || region.region_offset != 0
         || list.entries.iter().any(|entry| entry.len() != width)
     {
-        list.entries = std::sync::Arc::new(
-            list.entries
-                .iter()
-                .filter_map(|entry| {
-                    project_read_slice(entry, region.region_offset as usize, width, negative)
-                })
-                .collect(),
-        );
+        let mut projected = HashSet::new();
+        for entry in list.entries.iter() {
+            if let Some(slice) =
+                project_read_slice(entry, region.region_offset as usize, width, negative)
+            {
+                if let Some(previous) = projected.replace(slice) {
+                    *collisions.entry(previous).or_insert(1) += 1;
+                }
+            }
+        }
+        list.entries = projected.into();
     }
-    list
+    OnlistProjection {
+        source_entry_count,
+        loaded_onlist: list,
+        collisions: std::sync::Arc::new(collisions),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, clap::ValueEnum)]

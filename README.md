@@ -76,6 +76,18 @@ from truncated reads. Each position uses its own observed-base count. Exact
 sequence matching still requires the whole projected region; its match fraction
 is conditional on coverage, which is reported separately.
 
+`coverage` and `check` distinguish a complete read from a complete region.
+For example, a 95-base read can end four bases into a 16-base barcode. A
+95-base FASTQ record covers the expected window but only part of the barcode.
+The design alone does not imply a read error.
+
+For a partial onlist region, `onlist` and `check` split `exact_onlist_count`
+into `unique_onlist_count` and `ambiguous_onlist_count`. These count reads
+matching one or several distinct full sequences at the projected coordinates.
+`ambiguous_onlist_entry_count` counts full sequences that share their observed
+bases with another entry, not reads. Offlist and short reads are counted
+separately. These diagnostics do not fill missing bases or change filtering.
+
 `composition` reports A/C/G/T and non-ACGT counts at every position in each
 projected region. It is also included in `check`. Counts are case-insensitive
 and use FASTQ orientation, including negative-strand reads. Truncated reads
@@ -580,7 +592,7 @@ rejected before rendering.
 
 | Object | Meaning in `seqcheck` | Checks on that object |
 | --- | --- | --- |
-| input set | The supplied FASTQs resolved against the seqspec for one modality | `input_check` |
+| input set | The supplied FASTQs resolved against the seqspec for one modality | `input_check`, `library_coverage` |
 | resolved read | One matched seqspec file/read pair and its read geometry | `length`, file-level `coverage`, `primer` |
 | projected region | One seqspec region projected onto one resolved read | region-level `coverage`, `quality`, `composition`, `cut`, `hist` |
 | shared region segment | The part of one seqspec leaf region covered by two declared reads and observed in paired FASTQs | `overlap` |
@@ -596,7 +608,7 @@ The table below summarizes the read-based checks.
 | Command | Inputs | Check | Reports |
 | --- | --- | --- | --- |
 | `length` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Compare each observed read length to the matched read's `min_len` and `max_len` in the seqspec. | Sampled count, expected min/max length, observed min/max length, out-of-range count, out-of-range fraction |
-| `coverage` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Project expected regions onto each read and ask whether the observed read is long enough to cover each region. | Expected region coordinates, per-region covered count/fraction, full-read coverage count/fraction |
+| `coverage` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Compare the supplied read windows with each library region, then check record lengths against their windows. | Library coverage, expected coordinates, full/partial/absent/indeterminate counts, projected-window and full-read coverage |
 | `quality` | `spec`, `modality`, one or more FASTQs, optional `n_reads`, optional quality policy | Decode Phred+33 scores within each projected region and compare the region-wide and per-position low-quality fractions with the policy. | Covered count/fraction, base count, mean/minimum/maximum Phred, low-quality count/fraction, and mean Phred and low-quality fraction by region position |
 | `composition` | `spec`, `modality`, one or more FASTQs, optional `n_reads` | Count bases at each projected region position, including partial reads, without assuming uniform composition. | One-based region/read positions; observed-base denominator and A/C/G/T/non-ACGT counts at every position, including unobserved positions |
 | `overlap` | `spec`, `modality`, paired FASTQs, optional `n_reads`, optional overlap policy | Partition each declared read overlap at seqspec leaf-region boundaries, orient both observations to the library, and compare canonical base pairs within each shared segment. | Declared region and read coordinates, paired and fully observed record counts, matching, mismatching, and unresolved base counts, comparable, agreement, and mismatch fractions, fully matching record fraction, and mismatch fraction by region position |
@@ -683,12 +695,12 @@ Not every check uses all four outcomes. The table below gives the usual meaning 
 | --- | --- | --- | --- | --- | --- |
 | `input_check` | Matches the supplied FASTQs to seqspec file ids and read ids. | The expected files matched uniquely. | Expected files were not supplied. | The supplied FASTQs cannot be matched uniquely to the seqspec. | Usually not emitted here. |
 | `length` | Compares observed read lengths to the seqspec `min_len` and `max_len`. | The sampled reads stay within the declared range. | Some reads fall outside the declared range. | Usually not emitted here. | Usually not emitted here. |
-| `coverage` | Checks whether the reads cover the projected read geometry and named regions. | The read covers the full geometry or named region. | Coverage is incomplete. | Usually not emitted here. | Usually not emitted here. |
+| `coverage` | Compares read windows and observed lengths with library regions. | Reads cover the projected geometry or an entire region. | Some records fall short of the projected window. | Usually not emitted here. | A window covers only part of a region or its extent is uncertain. |
 | `quality` | Checks Phred+33 scores separately within every projected region. | The region-wide and per-position low-quality fractions are within the configured policy. | Either low-quality fraction exceeds the policy, no reads were observed, or the region was not covered. | Usually not emitted here. | Usually not emitted here. |
 | `overlap` | Checks whether paired reads agree on bases observed within the same declared region segment. | Enough declared base pairs are comparable, and mismatch fractions across the region and at every position are within the configured policy. | Evidence is incomplete, a mismatch fraction exceeds the policy, no mutually observed or comparable bases were available, or paired files have different record counts. | Record-name mismatches stop the command because the reads cannot be paired safely. | Variable-length geometry or the absence of an applicable overlap is reported without an agreement claim. |
 | `primer` | Checks whether a concrete fixed primer motif occurs in the reads. | The primer is absent, consistent with sequencing starting after it. | No reads were observed. | Usually not emitted here. | A primer motif occurs in the read. |
 | `fixed` | Checks fixed regions such as linkers or adapters. | The fixed region matches exactly in covered reads. | The exact match fraction is low or absent. | Usually not emitted here. | The region matches only part of the time, often in one dominant orientation. |
-| `onlist` | Checks barcodes, indices, or other onlist-backed regions against their whitelist. | The covered sequences are onlist. | Some covered sequences are offlist. | Usually not emitted here. Resource failures stop the command and should be diagnosed with `seqspec check`. | Usually not emitted here. |
+| `onlist` | Checks barcodes, indices, or other onlist-backed regions against their whitelist. | The covered sequences match the projected list. | Some covered sequences are offlist. | Resource failures stop the command and should be diagnosed with `seqspec check`. | Matches to partial regions may identify one or several full entries. |
 | `random` | Summarizes the sequence distribution of random regions such as UMI, barcode, cDNA, or scaffold sequence. | Usually not the main output of this check. | Usually not emitted here. | Usually not emitted here. | Reports entropy and the most frequent observed sequences. |
 
 ## Report Format
@@ -758,11 +770,23 @@ Each successful report emits an `input_check` result first. It records:
 
 Missing expected files are warnings, not hard failures, so subset runs remain valid.
 
-`coverage` emits three kinds of results:
+`coverage` emits four kinds of results:
 
 - one `input_check` result per invocation
 - one file-level `coverage` result per matched file/read
 - one region-level `coverage` result per matched file/read/region
+- one `library_coverage` result across the supplied inputs
+
+`library_coverage` lists each leaf in `library_regions`. It counts shared
+positions once, even on opposite strands. A region outside all supplied
+windows is `absent`, including when a mate was not supplied. Uncertain
+boundaries are `indeterminate`, not absent. This result describes the design,
+not the number of bases observed in the FASTQ.
+
+In each region-level result, `covered_count` and `covered_fraction` still refer
+to the projected window. The four counts `full_region_count`,
+`partial_region_count`, `absent_region_count` and `indeterminate_region_count`
+partition the sampled records by how much of the declared region they cover.
 
 `overlap` emits one result per matched file pair, read pair, and shared leaf
 region. If an overlap crosses a region boundary, each region receives its own
@@ -1084,3 +1108,21 @@ mechanical cause to each read.
 ## Development Note
 
 Codex was used to help build out parts of the Rust `seqspec` library and the `seqcheck` CLI, including implementation, testing, and documentation.
+
+## Optional construction checks
+
+Run `seqcheck check --relations plan.json --config NAME --spec library.yaml --modality dna --format json R1.fastq R2.fastq`
+with JSON from `seqmake relations` v0.2.0. Omit `--config` for a single plan.
+Supply one synchronized set of reads. SeqCheck validates the design digest and
+file pairing, then scores the cycle comparisons in the ordinary collector scan.
+No ProtoSeq installation is required.
+
+The `relations` result lists checks and counts in the same order. Equalities
+compare aligned offsets with the declared complement. A junction compares up to
+eight fixed bases per side in FASTQ order. A canonical difference contradicts
+the check. A match requires all its comparisons and, for junctions, two known
+flanks. Otherwise the tuple is unresolved. One-sided mismatch counts require
+the other side to match. The first four discordant tuple numbers are one-based.
+No thresholds, correction or cross-library record pairing are inferred.
+Use `seqmake explain` on the JSON report to verify the predictions against
+the construction. A discrepancy describes a measured sequence difference.

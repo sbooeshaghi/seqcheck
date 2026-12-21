@@ -797,6 +797,17 @@ fn test_onlist_json_matches_projected_prefixes_of_partial_region() {
         2
     );
     assert_eq!(metric_value(barcode, "observed", "exact_onlist_count"), 3);
+    // A can be AA or AC, T identifies TG, and G is offlist.
+    assert_eq!(metric_value(barcode, "observed", "unique_onlist_count"), 1);
+    assert_eq!(
+        metric_value(barcode, "observed", "ambiguous_onlist_count"),
+        2
+    );
+    assert_eq!(
+        metric_value(barcode, "observed", "ambiguous_onlist_entry_count"),
+        2
+    );
+    assert!(has_assessment(barcode, "ambiguous_onlist_projection"));
     assert_eq!(metric_value(barcode, "observed", "offlist_count"), 1);
     assert_eq!(
         metric_value(barcode, "observed", "exact_onlist_fraction"),
@@ -837,6 +848,12 @@ fn test_onlist_json_reverse_complements_partial_negative_region() {
         2
     );
     assert_eq!(metric_value(barcode, "observed", "exact_onlist_count"), 2);
+    assert_eq!(metric_value(barcode, "observed", "unique_onlist_count"), 2);
+    assert_eq!(
+        metric_value(barcode, "observed", "ambiguous_onlist_count"),
+        0
+    );
+    assert!(has_assessment(barcode, "unique_onlist_projection"));
     assert_eq!(metric_value(barcode, "observed", "offlist_count"), 0);
     assert!(has_assessment(barcode, "all_sequences_onlist"));
 }
@@ -951,6 +968,41 @@ fn test_cut_and_hist_warn_when_region_has_no_evidence() {
     }
 
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn partial_design_is_not_a_short_fastq_record() {
+    for command in ["coverage", "check"] {
+        let report = parse_json(&[
+            command,
+            "--format",
+            "json",
+            "-s",
+            "tests/fixtures/partial_onlist/spec.yaml",
+            "-m",
+            "rna",
+            "-n",
+            "0",
+            "tests/fixtures/partial_onlist/fastqs/partial.fastq",
+        ]);
+        let barcode = find_result(&report, |r| {
+            r["check"] == "coverage" && r["regions"] == serde_json::json!(["barcode"])
+        });
+        let expected = &metric_value(barcode, "expected", "expected_region")[0];
+        assert_eq!(expected["projection"], "partial");
+        assert_eq!(expected["projected_bases"], 1);
+        assert_eq!(expected["max_len"], 2);
+        assert_eq!(metric_value(barcode, "observed", "covered_count"), 4);
+        assert_eq!(metric_value(barcode, "observed", "full_region_count"), 0);
+        assert_eq!(metric_value(barcode, "observed", "partial_region_count"), 4);
+        assert_eq!(metric_value(barcode, "observed", "absent_region_count"), 0);
+        assert!(has_assessment(barcode, "region_projection_partial"));
+        assert!(!has_assessment(barcode, "region_coverage_complete"));
+        let file = find_result(&report, |r| {
+            r["check"] == "coverage" && r["regions"] == serde_json::json!([])
+        });
+        assert!(has_assessment(file, "full_read_coverage_complete"));
+    }
 }
 
 #[test]

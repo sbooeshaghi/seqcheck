@@ -1,5 +1,5 @@
 use super::localization::LocalizationCounts;
-use crate::context::{filter_regions_by_sequence_type, LoadedInputs, LoadedOnlist};
+use crate::context::{filter_regions_by_sequence_type, LoadedInputs, OnlistProjection};
 #[cfg(test)]
 use crate::measure::find_all_onlist_hits;
 use crate::onlist_distance::{Distance, DistanceArgs, DistanceDiagnostics};
@@ -28,23 +28,17 @@ struct OnlistRegionState {
     covered_count: usize,
     short_read_count: usize,
     exact_onlist_count: usize,
+    ambiguous_onlist_count: usize,
     offlist_count: usize,
     offlist_sequences: HashMap<String, usize>,
     localization: LocalizationCounts,
-}
-
-#[derive(Debug, Clone)]
-struct OnlistRegionLoad {
-    source: String,
-    source_entry_count: usize,
-    loaded_onlist: LoadedOnlist,
 }
 
 pub(crate) struct OnlistCollector {
     file_id: String,
     read_id: String,
     regions: Vec<seqspec::region::RegionCoordinate>,
-    loads: Vec<OnlistRegionLoad>,
+    loads: Vec<OnlistProjection>,
     state: Vec<OnlistRegionState>,
 }
 
@@ -97,17 +91,11 @@ impl OnlistCollector {
         let loads = regions
             .iter()
             .map(|region| {
-                let (source_entry_count, loaded_onlist) = input.projected_onlist(region)
-                .with_context(|| {
+                input.onlist_projection(region).with_context(|| {
                     format!(
                         "cannot load onlist for region '{}'; validate the resource with `seqspec check`",
                         region.region.region_id
                     )
-                })?;
-                Ok(OnlistRegionLoad {
-                    source: loaded_onlist.source.clone(),
-                    source_entry_count,
-                    loaded_onlist,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -168,6 +156,9 @@ impl OnlistCollector {
                     self.state[idx].covered_count += 1;
                     if evidence.matches == Some(true) {
                         self.state[idx].exact_onlist_count += 1;
+                        if self.loads[idx].collisions.contains_key(&observed) {
+                            self.state[idx].ambiguous_onlist_count += 1;
+                        }
                     } else {
                         self.state[idx].offlist_count += 1;
                         *self.state[idx]
@@ -212,7 +203,7 @@ fn build_onlist_result(
     read_id: &str,
     sampled_count: usize,
     region: &seqspec::region::RegionCoordinate,
-    load: &OnlistRegionLoad,
+    load: &OnlistProjection,
     state: &OnlistRegionState,
 ) -> crate::report::AtomicResult {
     let mut result = ResultBuilder::new(
@@ -225,7 +216,7 @@ fn build_onlist_result(
     let source_id = result.expected_scalar(
         "onlist_source",
         "Remote or local source declared for this whitelist.",
-        load.source.clone(),
+        load.loaded_onlist.source.clone(),
         None,
     );
     let region_id = result.expected_records(
@@ -234,6 +225,9 @@ fn build_onlist_result(
         vec![serde_json::json!({
             "start": usize::try_from(region.start).unwrap_or_default(),
             "stop": usize::try_from(region.stop).unwrap_or_default(),
+            "region_offset": region.region_offset,
+            "min_len": region.region.min_len,
+            "max_len": region.region.max_len,
             "region_type": region.region.region_type,
             "name": region.region.name
         })],
@@ -276,13 +270,13 @@ fn build_onlist_result(
     );
     let onlist_count_id = result.observed_scalar(
         "exact_onlist_count",
-        "Number of covered reads whose extracted sequence is present in the whitelist.",
+        "Number of covered reads matching at least one projected onlist sequence.",
         state.exact_onlist_count,
         Some("count"),
     );
     let onlist_fraction_id = result.observed_scalar(
         "exact_onlist_fraction",
-        "Fraction of covered reads whose extracted sequence is present in the whitelist.",
+        "Fraction of covered reads matching at least one projected onlist sequence.",
         crate::report::fraction_or_none(state.exact_onlist_count, state.covered_count),
         Some("fraction"),
     );
@@ -374,7 +368,7 @@ fn build_onlist_result(
         top_sequences(&state.offlist_sequences, TOP_SEQUENCE_LIMIT),
     );
 
-    let expected_ids = vec![source_id, region_id];
+    let expected_ids = vec![source_id, region_id.clone()];
     let observed_ids = vec![
         sampled_id,
         covered_id,
@@ -417,7 +411,7 @@ fn build_onlist_result(
         result.assessment(
             AssessmentType::Pass,
             "all_sequences_onlist",
-            "All covered sequences are present in the whitelist.",
+            "All covered sequences match the onlist at the projected coordinates.",
             expected_ids,
             observed_ids,
         );
@@ -429,6 +423,42 @@ fn build_onlist_result(
             expected_ids,
             observed_ids,
         );
+    }
+
+    if region.region_offset > 0 || region.stop - region.start < region.region.max_len {
+        let unique = state.exact_onlist_count - state.ambiguous_onlist_count;
+        let unique_id = result.observed_scalar(
+            "unique_onlist_count",
+            "Exact matches to a single distinct full onlist sequence.",
+            unique,
+            Some("count"),
+        );
+        let ambiguous_id = result.observed_scalar(
+            "ambiguous_onlist_count",
+            "Exact matches compatible with multiple distinct full onlist sequences.",
+            state.ambiguous_onlist_count,
+            Some("count"),
+        );
+        let entries_id = result.observed_scalar(
+            "ambiguous_onlist_entry_count",
+            "Distinct full onlist sequences sharing their projected bases with another entry.",
+            load.collisions.values().sum::<usize>(),
+            Some("count"),
+        );
+        if state.exact_onlist_count > 0 {
+            result.assessment(
+                AssessmentType::Interpretation,
+                if state.ambiguous_onlist_count > 0 {
+                    "ambiguous_onlist_projection"
+                } else {
+                    "unique_onlist_projection"
+                },
+                format!("Of {} exact matches to the sequenced part of '{}', {unique} identify one full onlist sequence and {} match several.",
+                    state.exact_onlist_count, region.region.region_id, state.ambiguous_onlist_count),
+                vec![region_id],
+                vec![unique_id, ambiguous_id, entries_id],
+            );
+        }
     }
 
     state.localization.append_orientation_metrics(&mut result);

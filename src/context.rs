@@ -8,7 +8,7 @@ use seqspec::onlist::Onlist;
 use seqspec::read::Read;
 use seqspec::region::{Region, RegionCoordinate};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as IoRead;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -84,12 +84,20 @@ pub struct LoadedOnlist {
     pub entries: Arc<HashSet<String>>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct OnlistProjection {
+    pub source_entry_count: usize,
+    pub loaded_onlist: LoadedOnlist,
+    // Only slices shared by multiple distinct full entries need a count.
+    pub collisions: Arc<HashMap<String, usize>>,
+}
+
 // One validated spec and modality per run. Different regions can select different
 // columns of the same file. Read orientation and truncation affect only projection.
 #[derive(Debug, Default)]
 struct OnlistCache {
     original: BTreeMap<String, LoadedOnlist>,
-    projected: BTreeMap<(String, i64, i64, bool), LoadedOnlist>,
+    projected: BTreeMap<(String, i64, i64, bool), OnlistProjection>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,8 +128,12 @@ impl ResolvedInput {
         &self,
         region: &RegionCoordinate,
     ) -> Result<(usize, LoadedOnlist)> {
+        let projection = self.onlist_projection(region)?;
+        Ok((projection.source_entry_count, projection.loaded_onlist))
+    }
+
+    pub(crate) fn onlist_projection(&self, region: &RegionCoordinate) -> Result<OnlistProjection> {
         let list = self.onlist(&region.region)?;
-        let count = list.entries.len();
         let negative = self.read.strand == "neg";
         let key = (
             region.region.region_id.clone(),
@@ -136,8 +148,8 @@ impl ResolvedInput {
         let projected = resources
             .projected
             .entry(key)
-            .or_insert_with(|| crate::measure::project_onlist_to_region(list, region, negative));
-        Ok((count, projected.clone()))
+            .or_insert_with(|| crate::measure::onlist_projection(list, region, negative));
+        Ok(projected.clone())
     }
 
     pub fn file_id(&self) -> String {

@@ -13,6 +13,8 @@ pub mod patterns;
 pub mod placement;
 mod record_output;
 pub mod recovery;
+mod relation_plan;
+mod relations;
 pub mod report;
 pub mod sampling;
 pub mod scan;
