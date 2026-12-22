@@ -141,7 +141,10 @@ unread records. `--sampling reservoir --seed 17` instead streams the full input
 and retains N synchronized tuples for measurement. `-n 0` streams all records.
 
 Gzip is detected by content for both FASTQs and onlists, including concatenated
-members, regardless of the filename or URL query string. Onlists must contain
+members, regardless of the filename or URL query string. SeqCheck uses SeqSpec
+to verify each loaded onlist before counting matches. A declared MD5 must match
+the uncompressed bytes or, for older gzip lists, the stored bytes. A mismatch
+is a reference error, not an offlist read. Onlists must contain
 concrete A/C/G/T sequences within the region's declared length range. Tables must
 identify one unambiguous sequence column. Invalid entries, tied candidate columns,
 and quoted delimiters are errors, not silently dropped rows or merged lists.

@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::process::{Command, Output};
@@ -17,8 +19,8 @@ impl Fixture {
         )
         .unwrap();
         let path = dir.path().join("barcodes.txt");
-        fs::write(&path, entries.join("\n") + "\n").unwrap();
-        spec["library_spec"][0]["regions"][1]["onlist"]["url"] = json!(path);
+        spec["library_spec"][0]["regions"][1]["onlist"] =
+            common::write_onlist(path, entries.join("\n") + "\n");
         fs::write(
             dir.path().join("spec.json"),
             serde_json::to_vec(&spec).unwrap(),

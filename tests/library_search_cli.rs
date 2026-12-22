@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -29,10 +31,7 @@ impl Fixture {
             r
         };
         let mut barcode = leaf("foreign_barcode", "onlist", "NNNN");
-        let mut list = spec["library_spec"][0]["regions"][1]["onlist"].clone();
-        fs::write(dir.path().join("barcodes.txt"), "AAGC\nGTTC\n").unwrap();
-        list["url"] = json!(dir.path().join("barcodes.txt"));
-        barcode["onlist"] = list;
+        barcode["onlist"] = common::write_onlist(dir.path().join("barcodes.txt"), "AAGC\nGTTC\n");
         let regions = vec![
             leaf("primer", "fixed", "ATGCCGTA"),
             leaf("insert", "random", &"X".repeat(40)),

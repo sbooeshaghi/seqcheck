@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -21,8 +23,8 @@ impl Fixture {
         .unwrap();
         let mut spec = serde_json::to_value(spec).unwrap();
         let template = spec["library_spec"][0]["regions"][0].clone();
-        let onlist = spec["library_spec"][0]["regions"][1]["onlist"].clone();
-        fs::write(dir.path().join("onlist.txt"), "CCTA\nGCAG\nTCCT\nTCCA\n").unwrap();
+        let onlist =
+            common::write_onlist(dir.path().join("onlist.txt"), "CCTA\nGCAG\nTCCT\nTCCA\n");
         let definitions = [
             ("p1", "fixed", "ATCGATCCGTTA".to_string()),
             ("insert", "random", "X".repeat(80)),
@@ -46,7 +48,6 @@ impl Fixture {
             r["max_len"] = json!(seq.len());
             if kind == "onlist" {
                 r["onlist"] = onlist.clone();
-                r["onlist"]["url"] = json!(dir.path().join("onlist.txt"));
             }
             joined.push_str(&seq);
             regions.push(r);

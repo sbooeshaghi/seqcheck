@@ -1,4 +1,6 @@
 //! Small independently counted cases for the empirical QC contract.
+mod common;
+
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
 use std::fs;
@@ -341,10 +343,11 @@ fn coverage_separates_short_records_from_unsequenced_regions() {
 fn offset_onlist_identity_uses_distinct_sequences_in_read_orientation() {
     for strand in ["pos", "neg"] {
         let mut fixture = Fixture::new();
-        let onlist = fixture.root.join("barcodes.txt");
-        fs::write(&onlist, "ACAT\nACAT\nTCAA\nAAGT\n").unwrap();
         fixture.spec["seqspec_version"] = json!("0.6.0");
-        fixture.spec["library_spec"][0]["regions"][1]["onlist"]["url"] = json!(onlist);
+        fixture.spec["library_spec"][0]["regions"][1]["onlist"] = common::write_onlist(
+            fixture.root.join("barcodes.txt"),
+            "ACAT\nACAT\nTCAA\nAAGT\n",
+        );
         if strand == "neg" {
             fixture.spec["library_spec"][0]["regions"]
                 .as_array_mut()
@@ -611,13 +614,11 @@ fn wrapped_crlf_fastq_and_all_gzip_members_are_read() {
 fn onlist_members_are_not_dropped_or_invalid_sequences_truncated_to_fit() {
     let mut fixture = Fixture::new();
     let onlist = fixture.root.join("barcodes.bin");
-    fixture.spec["library_spec"][0]["regions"][1]["onlist"]["url"] = json!(onlist);
-    fixture.write(&[("ACGTTTGGCCCC", "IIIIIIIIIIII")]);
-    fs::write(
+    fixture.spec["library_spec"][0]["regions"][1]["onlist"] = common::write_onlist(
         &onlist,
         [gzip(b""), gzip(b"TGCA\n"), gzip(b"ACGT\n")].concat(),
-    )
-    .unwrap();
+    );
+    fixture.write(&[("ACGTTTGGCCCC", "IIIIIIIIIIII")]);
     let report = fixture.report("onlist");
     let result = report["results"]
         .as_array()
@@ -626,9 +627,35 @@ fn onlist_members_are_not_dropped_or_invalid_sequences_truncated_to_fit() {
         .find(|r| r["check"] == "onlist")
         .unwrap();
     assert_eq!(metric(result, "exact_onlist_count"), 1);
-    for bad in ["ACGTA\n", "ACGT\nACGTA\n", "ACGT\tTGCA\n"] {
-        fs::write(&onlist, bad).unwrap();
-        assert!(!fixture.run("onlist", &[]).status.success(), "{bad}");
+    for (bad, expected) in [
+        ("ACGTA\n", "invalid onlist sequence"),
+        ("ACGT\nACGTA\n", "invalid onlist sequence"),
+        ("ACGT\tTGCA\n", "multiple candidate sequence columns"),
+    ] {
+        fixture.spec["library_spec"][0]["regions"][1]["onlist"] =
+            common::write_onlist(&onlist, bad);
+        fixture.write(&[("ACGTTTGGCCCC", "IIIIIIIIIIII")]);
+        let output = fixture.run("onlist", &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{bad}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn changed_reference_fails_before_scoring_reads() {
+    let mut fixture = Fixture::new();
+    let path = fixture.root.join("barcodes.txt");
+    fixture.spec["library_spec"][0]["regions"][1]["onlist"] = common::write_onlist(&path, "ACGT\n");
+    fixture.write(&[("ACGTTTGGCCCC", "IIIIIIIIIIII")]);
+    fs::write(path, "TCGT\n").unwrap();
+    for command in ["onlist", "check"] {
+        let output = fixture.run(command, &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("onlist MD5 mismatch"));
+        assert!(output.stdout.is_empty());
     }
 }
 

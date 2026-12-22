@@ -1,15 +1,14 @@
 use crate::auth::RemoteAccess;
-use crate::sequence::is_concrete_dna;
 use anyhow::{anyhow, bail, Context, Result};
 use seqspec::assay::Assay;
 use seqspec::file::File;
 use seqspec::models::region_type::RegionTypeValue;
 use seqspec::onlist::Onlist;
+use seqspec::onlist_io;
 use seqspec::read::Read;
 use seqspec::region::{Region, RegionCoordinate};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read as IoRead;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -370,24 +369,22 @@ pub fn load_onlist(
     let source = onlist_source(spec_base, onlist)?;
     let label = crate::auth::source_label(&source);
 
-    let entries = match onlist.urltype.as_str() {
-        "local" => read_onlist_entries(std::fs::File::open(&source)?, region)
-            .with_context(|| format!("failed to read onlist '{}'", source))?,
-        "http" | "https" | "ftp" => read_remote_onlist_entries(remote_access, region, &source)
-            .with_context(|| format!("failed to stream remote onlist '{}'", label))?,
+    let loaded = match onlist.urltype.as_str() {
+        "local" => onlist_io::load(Path::new(&source), region),
+        "http" | "https" | "ftp" => {
+            remote_access.with_reader(&source, |reader| onlist_io::read(reader, region))
+        }
         other => bail!(
             "unsupported onlist urltype '{}' for region '{}'",
             other,
             region.region_id
         ),
-    };
-    if entries.is_empty() {
-        bail!("onlist '{}' contains no sequence entries", label);
     }
+    .map_err(|e| anyhow!("failed to read onlist '{label}': {e:#}"))?;
 
     Ok(LoadedOnlist {
         source: label,
-        entries: Arc::new(entries),
+        entries: Arc::new(loaded.entries.into_iter().collect()),
     })
 }
 
@@ -590,20 +587,9 @@ fn normalize_fastq_name(value: &str) -> &str {
 
 fn onlist_source(spec_base: Option<&Path>, onlist: &Onlist) -> Result<String> {
     if onlist.urltype == "local" {
-        let relative = PathBuf::from(
-            seqspec::utils::local_onlist_locator(onlist).map_err(|err| anyhow!(err))?,
-        );
-        let resolved = if relative.is_absolute() {
-            relative
-        } else if let Some(base) = spec_base {
-            base.join(relative)
-        } else {
-            bail!(
-                "cannot resolve local onlist '{}' without a local seqspec source",
-                onlist.filename
-            );
-        };
-        Ok(resolved.to_string_lossy().to_string())
+        Ok(onlist_io::local_path(onlist, spec_base)?
+            .to_string_lossy()
+            .into_owned())
     } else {
         Ok(onlist.url.clone())
     }
@@ -726,313 +712,6 @@ fn resolve_primer_region(spec: &Assay, modality: &str, read: &Read) -> Result<Re
         })
 }
 
-fn normalize_onlist_text(region: &Region, text: &str) -> Result<HashSet<String>> {
-    if let Some(entries) = try_parse_delimited_onlist(region, text)? {
-        return Ok(entries);
-    }
-    let mut entries = HashSet::new();
-    for value in text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    {
-        if !field_matches_region(value, region) {
-            bail!(
-                "invalid onlist sequence '{}' for region '{}': expected A/C/G/T and length {}..={}",
-                value,
-                region.region_id,
-                region.min_len,
-                region.max_len
-            );
-        }
-        entries.insert(value.to_ascii_uppercase());
-    }
-    Ok(entries)
-}
-
-fn try_parse_delimited_onlist(region: &Region, text: &str) -> Result<Option<HashSet<String>>> {
-    let candidate_lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect::<Vec<_>>();
-    if candidate_lines.is_empty() {
-        return Ok(None);
-    }
-
-    let mut best_delimiter = None;
-    let mut best_column_rows = 0usize;
-    let mut best_width = 0usize;
-    for delimiter in [',', '\t'] {
-        let rows_with_columns = candidate_lines
-            .iter()
-            .filter(|line| line.contains(delimiter))
-            .count();
-        let width = candidate_lines
-            .iter()
-            .map(|line| line.split(delimiter).count())
-            .max()
-            .unwrap_or_default();
-        if rows_with_columns > best_column_rows
-            || (rows_with_columns == best_column_rows && width > best_width)
-        {
-            best_delimiter = Some(delimiter);
-            best_column_rows = rows_with_columns;
-            best_width = width;
-        }
-    }
-
-    let Some(delimiter) = best_delimiter else {
-        return Ok(None);
-    };
-    if best_column_rows == 0 || best_width < 2 {
-        return Ok(None);
-    }
-
-    for line in &candidate_lines {
-        for field in line.split(delimiter).map(str::trim) {
-            if field.contains('"')
-                && !(field.starts_with('"')
-                    && field.ends_with('"')
-                    && field.bytes().filter(|b| *b == b'"').count() == 2)
-            {
-                bail!("quoted delimiters and escaped quotes are not supported in onlist tables; provide a plain sequence column");
-            }
-        }
-    }
-    let rows = candidate_lines
-        .iter()
-        .map(|line| {
-            line.split(delimiter)
-                .map(normalize_cell)
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let has_header = detect_header(region, &rows);
-    let header = has_header.then(|| rows[0].clone());
-    let data_rows = if has_header { &rows[1..] } else { &rows[..] };
-    if data_rows.is_empty() {
-        bail!(
-            "onlist table for region '{}' has no data rows",
-            region.region_id
-        );
-    }
-
-    let mut column_match_counts = vec![0usize; best_width];
-    for row in data_rows {
-        for (idx, value) in row.iter().enumerate() {
-            if field_matches_region(value, region) {
-                column_match_counts[idx] += 1;
-            }
-        }
-    }
-
-    let candidate_columns = column_match_counts
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, count)| if *count > 0 { Some(idx) } else { None })
-        .collect::<Vec<_>>();
-    if candidate_columns.is_empty() {
-        bail!(
-            "onlist table for region '{}' has no valid sequence column",
-            region.region_id
-        );
-    }
-
-    let selected_columns = select_onlist_columns(region, header.as_deref(), &column_match_counts);
-    let selected_columns = if selected_columns.is_empty() {
-        candidate_columns
-    } else {
-        selected_columns
-    };
-    if selected_columns.len() != 1 {
-        bail!(
-            "onlist for region '{}' has multiple candidate sequence columns; provide a resource with one unambiguous sequence column",
-            region.region_id
-        );
-    }
-
-    let mut entries = HashSet::new();
-    for (row_number, row) in data_rows.iter().enumerate() {
-        for idx in &selected_columns {
-            let value = row.get(*idx).map(String::as_str).unwrap_or("");
-            if !field_matches_region(value, region) {
-                bail!("invalid onlist sequence '{}' for region '{}' in data row {}: expected A/C/G/T and length {}..={}", value, region.region_id, row_number + 1, region.min_len, region.max_len);
-            }
-            entries.insert(value.to_ascii_uppercase());
-        }
-    }
-
-    if entries.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(entries))
-}
-
-fn normalize_cell(value: &str) -> String {
-    value.trim().trim_matches('"').to_string()
-}
-
-fn field_matches_region(value: &str, region: &Region) -> bool {
-    if !is_concrete_dna(value) {
-        return false;
-    }
-    let len = value.len();
-    let min_len = usize::try_from(region.min_len).unwrap_or_default();
-    let max_len = usize::try_from(region.max_len).unwrap_or_default();
-    len >= min_len && len <= max_len
-}
-
-fn detect_header(region: &Region, rows: &[Vec<String>]) -> bool {
-    if rows
-        .first()
-        .is_some_and(|row| row.iter().any(|value| is_concrete_dna(value)))
-    {
-        return false;
-    }
-    if rows.len() < 2 {
-        return false;
-    }
-    let first_matches = rows[0]
-        .iter()
-        .filter(|value| field_matches_region(value, region))
-        .count();
-    let recognizable_header = rows[0].iter().any(|value| {
-        region_header_score(region, value) > 0
-            || matches!(
-                value.to_ascii_lowercase().as_str(),
-                "id" | "name" | "sequence" | "index"
-            )
-    });
-    let subsequent_matches = rows[1..]
-        .iter()
-        .take(5)
-        .map(|row| {
-            row.iter()
-                .filter(|value| field_matches_region(value, region))
-                .count()
-        })
-        .sum::<usize>();
-
-    first_matches == 0 && recognizable_header && subsequent_matches > 0
-}
-
-fn select_onlist_columns(
-    region: &Region,
-    header: Option<&[String]>,
-    column_match_counts: &[usize],
-) -> Vec<usize> {
-    let candidate_columns = column_match_counts
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, count)| if *count > 0 { Some(idx) } else { None })
-        .collect::<Vec<_>>();
-    if candidate_columns.is_empty() {
-        return Vec::new();
-    }
-
-    if let Some(header) = header {
-        let mut best_score = i32::MIN;
-        let mut best_columns = Vec::new();
-        for (idx, name) in header.iter().enumerate() {
-            let score = region_header_score(region, name);
-            if score > best_score {
-                best_score = score;
-                best_columns.clear();
-                best_columns.push(idx);
-            } else if score == best_score {
-                best_columns.push(idx);
-            }
-        }
-        if best_score > 0 {
-            return best_columns;
-        }
-    }
-
-    candidate_columns
-}
-
-fn region_header_score(region: &Region, header: &str) -> i32 {
-    let header = header.to_ascii_lowercase();
-    let mut score = 0;
-
-    if region.region_type.is_index5() {
-        if header.contains("i5") || header.contains("index5") || header.contains("index 5") {
-            score += 8;
-        }
-        if header.contains("index2") {
-            score += 6;
-        }
-        if header.contains("i7") {
-            score -= 8;
-        }
-    }
-    if region.region_type.is_index7() {
-        if header.contains("i7") || header.contains("index7") || header.contains("index 7") {
-            score += 8;
-        }
-        if header.contains("index(") {
-            score += 2;
-        }
-        if header.contains("i5") || header.contains("index2") {
-            score -= 8;
-        }
-    }
-    if region.region_type.is_cell_or_nucleus_barcode() {
-        if header.contains("barcode") {
-            score += 8;
-        }
-        if header.contains("cell") || header.contains("cb") {
-            score += 4;
-        }
-    }
-    if region.region_type.is_molecule_barcode() && header.contains("umi") {
-        score += 8;
-    }
-    if region.region_type.has_term("RGN:measure:guide")
-        && (header.contains("spacer")
-            || header.contains("guide")
-            || header.contains("grna")
-            || header.contains("sgrna"))
-    {
-        score += 8;
-    }
-
-    for token in tokenize_region_metadata(region) {
-        if token.len() > 1 && header.contains(&token) {
-            score += 2;
-        }
-    }
-
-    score
-}
-
-fn tokenize_region_metadata(region: &Region) -> Vec<String> {
-    format!(
-        "{} {} {}",
-        region.region_id, region.name, region.region_type
-    )
-    .split(|c: char| !c.is_ascii_alphanumeric())
-    .filter(|token| !token.is_empty())
-    .map(|token| token.to_ascii_lowercase())
-    .collect()
-}
-
-fn read_remote_onlist_entries(
-    remote_access: &RemoteAccess,
-    region: &Region,
-    url: &str,
-) -> Result<HashSet<String>> {
-    remote_access.with_reader(url, |reader| read_onlist_entries(reader, region))
-}
-
-fn read_onlist_entries(reader: impl IoRead, region: &Region) -> Result<HashSet<String>> {
-    let mut text = String::new();
-    crate::input::decompress(reader)?.read_to_string(&mut text)?;
-    normalize_onlist_text(region, &text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,6 +725,12 @@ mod tests {
     use std::io::{Read as IoReadTrait, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    fn normalize_onlist_text(region: &Region, text: &str) -> Result<HashSet<String>> {
+        Ok(onlist_io::parse_sequences(region, text)?
+            .into_iter()
+            .collect())
+    }
 
     fn sample_file(file_id: &str, filename: &str, url: &str) -> File {
         File::new(
@@ -1233,6 +918,23 @@ mod tests {
             &mate.onlist(&region.region).unwrap().entries,
             &source.entries
         ));
+    }
+
+    #[test]
+    fn changed_reference_must_not_be_scored_as_offlist_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut region = primer_region(&sample_assay(), "barcode");
+        let path = tmp.path().join("barcodes.txt");
+        let original = b"id,barcode\n1,ACGT\n2,TGCA\n";
+        region.onlist.as_mut().unwrap().md5 = format!("{:x}", md5::compute(original));
+        let load = || load_onlist(Some(tmp.path()), &region, &RemoteAccess::anonymous());
+        std::fs::write(&path, original).unwrap();
+        assert!(load().unwrap().entries.contains("ACGT"));
+        std::fs::write(&path, b"id,barcode\n1,ACGA\n2,TGCA\n").unwrap();
+        assert!(load()
+            .unwrap_err()
+            .to_string()
+            .contains("onlist MD5 mismatch"));
     }
 
     #[test]
@@ -1447,9 +1149,11 @@ mod tests {
         encoder.write_all(b"AAAA\t1\nCCCC\t2\n").unwrap();
         let compressed = encoder.finish().unwrap();
 
-        let observed =
-            read_onlist_entries(&compressed[..], &primer_region(&sample_assay(), "barcode"))
-                .unwrap();
+        let observed = onlist_io::read(&compressed[..], &primer_region(&sample_assay(), "barcode"))
+            .unwrap()
+            .entries
+            .into_iter()
+            .collect::<HashSet<_>>();
 
         assert!(observed.contains("AAAA"));
         assert!(observed.contains("CCCC"));
@@ -1563,7 +1267,7 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
     }
 
     #[test]
-    fn test_region_header_score_uses_ontology_semantics() {
+    fn region_ontology_selects_the_sequence_column() {
         let cell_barcode = Region::new_with_region_type_value(
             "cell_id".to_string(),
             RegionTypeValue::from(vec!["RGN:partition:cell".to_string()]),
@@ -1590,8 +1294,14 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
             vec![],
         );
 
-        assert!(region_header_score(&cell_barcode, "cell_barcode") >= 8);
-        assert!(region_header_score(&guide, "sgRNA spacer") >= 8);
+        for (region, header, width) in [
+            (cell_barcode, "cell_barcode", 16),
+            (guide, "sgRNA spacer", 20),
+        ] {
+            let word = "A".repeat(width);
+            let table = format!("other,{header}\n{},{word}\n", "C".repeat(width));
+            assert_eq!(onlist_io::parse_sequences(&region, &table).unwrap(), [word]);
+        }
     }
 
     #[test]
@@ -1635,6 +1345,7 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(b"CCCC\t2\n").unwrap();
         body.extend(encoder.finish().unwrap());
+        let md5 = format!("{:x}", md5::compute(&body));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1650,24 +1361,14 @@ SI-A2,GTGGATCAAA,GCCAACCCTG,CAGGGTTGGC\n";
             stream.write_all(&body).unwrap();
         });
 
-        let access = RemoteAccess::anonymous();
-        let region = Region::new(
-            "barcode".to_string(),
-            "barcode".to_string(),
-            "Barcode".to_string(),
-            "onlist".to_string(),
-            String::new(),
-            4,
-            4,
-            None,
-            vec![],
-        );
-        let observed = read_remote_onlist_entries(
-            &access,
-            &region,
-            &format!("http://{}/barcodes.txt?download=1", addr),
-        )
-        .unwrap();
+        let mut region = primer_region(&sample_assay(), "barcode");
+        let list = region.onlist.as_mut().unwrap();
+        list.urltype = "http".into();
+        list.md5 = md5;
+        list.url = format!("http://{addr}/barcodes.txt?download=1");
+        let observed = load_onlist(None, &region, &RemoteAccess::anonymous())
+            .unwrap()
+            .entries;
 
         server.join().unwrap();
 

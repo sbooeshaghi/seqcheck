@@ -1,3 +1,5 @@
+mod common;
+
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::Value;
@@ -15,8 +17,6 @@ static TEMP_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn localization_report(command: &str, strand: &str, motif: &str, reads: &[&str]) -> Value {
     let root = std::path::PathBuf::from(temp_path("localization"));
     fs::create_dir_all(&root).unwrap();
-    let onlist = root.join("barcodes.txt");
-    fs::write(&onlist, format!("{motif}\n")).unwrap();
     let leaf = |id: &str, kind: &str, sequence: &str| {
         let role = match (id.ends_with("primer"), kind) {
             (true, _) => "RGN:technical:primer",
@@ -31,10 +31,7 @@ fn localization_report(command: &str, strand: &str, motif: &str, reads: &[&str])
         })
     };
     let mut barcode = leaf("barcode", "onlist", "NNNN");
-    barcode["onlist"] = serde_json::json!({
-        "file_id": "barcodes.txt", "filename": "barcodes.txt", "filetype": "txt",
-        "filesize": 0, "url": onlist, "urltype": "local", "md5": "0".repeat(32)
-    });
+    barcode["onlist"] = common::write_onlist(root.join("barcodes.txt"), format!("{motif}\n"));
     let spec = serde_json::json!({
         "seqspec_version": "0.5.0", "assay_id": "localization", "name": "Localization",
         "doi": "", "date": "04 September 2026", "description": "Exact-hit localization fixture",

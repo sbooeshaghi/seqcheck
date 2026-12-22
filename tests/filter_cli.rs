@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -641,7 +643,7 @@ fn fixed_missing_fixture() -> Fixture {
     let mut f = Fixture::new();
     let library = &mut f.spec["library_spec"][0];
     let template = library["regions"][0].clone();
-    let onlist = library["regions"][1]["onlist"].clone();
+    let onlist = common::write_onlist(f.dir.path().join("barcodes.txt"), "GGCCTCACTTGGTCCA\n");
     let mut regions = vec![];
     let mut joined = String::new();
     for (id, kind, seq) in [
@@ -659,7 +661,6 @@ fn fixed_missing_fixture() -> Fixture {
         r["max_len"] = json!(seq.len());
         if kind == "onlist" {
             r["onlist"] = onlist.clone();
-            r["onlist"]["url"] = json!(f.dir.path().join("barcodes.txt"));
         }
         regions.push(r);
         joined.push_str(seq);
@@ -668,7 +669,6 @@ fn fixed_missing_fixture() -> Fixture {
     library["min_len"] = json!(joined.len());
     library["max_len"] = json!(joined.len());
     library["sequence"] = json!(joined);
-    fs::write(f.path("barcodes.txt"), "GGCCTCACTTGGTCCA\n").unwrap();
     f.spec["sequence_spec"][0]["min_len"] = json!(28);
     f.spec["sequence_spec"][0]["max_len"] = json!(28);
     let mut mate = f.spec["sequence_spec"][0].clone();
@@ -762,7 +762,7 @@ fn fixed_missing_uses_negative_strand_projection_not_literal_library_string() {
 fn joint_fixed_support_preserves_matching_mates_and_rejected_pair_order() {
     let mut f = fixed_missing_fixture();
     let template = f.spec["library_spec"][0]["regions"][0].clone();
-    let onlist = f.spec["library_spec"][0]["regions"][2]["onlist"].clone();
+    let onlist = common::write_onlist(f.path("barcodes.txt"), "GGATTAGG\nTAGACGGA\nTGATACGT\n");
     let mut regions = vec![];
     let mut joined = String::new();
     for (id, kind, seq) in [
@@ -795,7 +795,6 @@ fn joint_fixed_support_preserves_matching_mates_and_rejected_pair_order() {
             read[key] = json!(99);
         }
     }
-    fs::write(f.path("barcodes.txt"), "GGATTAGG\nTAGACGGA\nTGATACGT\n").unwrap();
     let clean = "TCGGACGATCATGGGGGATTAGGCAAGTATGCAGCGCGCTCAAGCACGTGGATTAGACGGAAGTCGTACGCCGATGCGAAACATCGGCCACTGATACGT";
     let missing = "TCNNNCNATCATGGGGGATTAGGCANGTATGCAGCGCGCTCAAGCACGTGGATTAGACGGAAGTCGTACGCCGATGCGAAACATCGGCCACTGATACGT";
     let mut third = clean.as_bytes().to_vec();

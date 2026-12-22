@@ -13,7 +13,7 @@ flate2 = "1"
 reqwest = { version = "0.12", features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-seqspec = { git = "https://github.com/pachterlab/seqspec", rev = "73591e184f904ffd3e841df5fb23e0fadb493978" }
+seqspec = { git = "https://github.com/pachterlab/seqspec", rev = "e4bcf94e121282daa3b1adda77486f4d38a912b9" }
 toml = "0.8"
 rand = "=0.10.2"
 rand_pcg = "=0.10.2"

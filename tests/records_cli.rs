@@ -1,3 +1,5 @@
+mod common;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -1037,12 +1039,10 @@ fn structure_patterns_agree_across_check_inspect_and_extract() {
 #[test]
 fn shared_barcode_lists_resolve_jointly_in_check_inspect_and_extract() {
     let mut f = Fixture::new();
-    let onlist = f.root.join("shared.txt");
-    fs::write(&onlist, "ACGA\nCGTC\n").unwrap();
     let original = f.spec["library_spec"][0]["regions"].clone();
     let mut a = original[1].clone();
     a["region_id"] = json!("bc3");
-    a["onlist"]["url"] = json!(onlist);
+    a["onlist"] = common::write_onlist(f.root.join("shared.txt"), "ACGA\nCGTC\n");
     let mut b = a.clone();
     b["region_id"] = json!("bc2");
     let mut linker = original[2].clone();
