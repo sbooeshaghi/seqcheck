@@ -1,9 +1,11 @@
 //! Evaluate precompiled cycle comparisons while the ordinary collectors run.
+mod conditional;
 use crate::context::LoadedInputs;
 use crate::relation_plan::{self, Bound, Check};
 use crate::report::{AssessmentType, AtomicResult, ResultBuilder};
 use crate::scan::FastqRecord;
-use anyhow::{ensure, Result};
+use anyhow::Result;
+use conditional::Conditional;
 use std::path::Path;
 
 #[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -122,16 +124,13 @@ pub(crate) struct Evaluator {
     bound: Bound,
     slots: Vec<[Option<usize>; 2]>,
     counts: Vec<Counts>,
+    conditional: Vec<Conditional>,
 }
 
 impl Evaluator {
     pub(crate) fn new(path: &Path, config: Option<&str>, loaded: &LoadedInputs) -> Result<Self> {
         let bound = relation_plan::load(path, config, &loaded.spec)?;
         let checks = &bound.plan.checks;
-        ensure!(
-            !checks.is_empty(),
-            "no within-tuple checks in this configuration"
-        );
         let find = |id: &str| loaded.inputs.iter().position(|i| i.read.read_id == id);
         let slots = checks
             .iter()
@@ -141,13 +140,23 @@ impl Evaluator {
             })
             .collect();
         let counts = vec![Counts::default(); checks.len()];
+        let conditional = bound
+            .conditions
+            .iter()
+            .flat_map(|g| &g.tests)
+            .map(|test| Conditional::bind(test, &bound.plan, loaded))
+            .collect::<Result<_>>()?;
         Ok(Self {
+            conditional,
             bound,
             slots,
             counts,
         })
     }
     pub(crate) fn observe(&mut self, tuple: &[FastqRecord<'_>]) {
+        for test in &mut self.conditional {
+            test.observe(&self.bound.plan, &self.slots, tuple);
+        }
         let read = |i: Option<usize>| i.map_or(&[][..], |j| tuple[j].sequence.as_bytes());
         for ((check, [x, y]), count) in self
             .bound
@@ -161,8 +170,10 @@ impl Evaluator {
         }
     }
     pub(crate) fn finish(self, loaded: &LoadedInputs, n: usize) -> AtomicResult {
+        // SeqMake interprets a "relations" row as actual measurements.
+        let empty = self.bound.plan.checks.is_empty();
         let mut row = ResultBuilder::new(
-            "relations",
+            if empty { "relation_plan" } else { "relations" },
             loaded.inputs.iter().map(|i| i.file_id()).collect(),
             loaded
                 .inputs
@@ -195,7 +206,33 @@ impl Evaluator {
             self.bound.plan.checks,
         );
         row.observed_scalar("sampled_count", "Synchronized tuples", n, Some("count"));
+        if empty {
+            let count = row.observed_scalar(
+                "applicable_check_count",
+                "Within-tuple checks in the selected plan",
+                0,
+                Some("count"),
+            );
+            row.assessment(
+                AssessmentType::Interpretation,
+                "no_applicable_relation_checks",
+                "This configuration has no within-tuple checks. Only ordinary QC was evaluated.",
+                vec![exp],
+                vec![count],
+            );
+            return row.build();
+        }
         let obs=row.observed_records("counts","Matches require complete evidence. One definite difference is a mismatch. Examples are up to four one-based tuple numbers. Side-specific counts require both sides to be classified.",&self.counts);
+        if let Some(group) = self.bound.conditions {
+            row.expected_scalar(
+                "conditions_sha256",
+                "Eligibility tests bound to the plan",
+                group.sha256,
+                None,
+            );
+            row.expected_records("conditions","Each row tests two complete onlist words after its layout anchors. Rows may overlap.",group.tests);
+            row.observed_records("conditional_counts","Per condition, in order. The wrong-mate mean excludes self-pairs. The offset control moves the second word one cycle later.",self.conditional.into_iter().map(Conditional::finish).collect::<Vec<_>>());
+        }
         let failed = self.counts.iter().filter(|v| v.mismatching > 0).count();
         let unknown = self
             .counts

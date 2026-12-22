@@ -1117,6 +1117,10 @@ Supply one synchronized set of reads. SeqCheck validates the design digest and
 file pairing, then scores the cycle comparisons in the ordinary collector scan.
 No ProtoSeq installation is required.
 
+If the selected plan has no within-tuple checks, SeqCheck still validates the
+plan and runs ordinary QC. It reports a `relation_plan` result with
+`applicable_check_count: 0` rather than a passing `relations` measurement.
+
 The `relations` result lists checks and counts in the same order. Equalities
 compare aligned offsets with the declared complement. A junction compares up to
 eight fixed bases per side in FASTQ order. A canonical difference contradicts

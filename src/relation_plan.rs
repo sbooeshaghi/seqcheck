@@ -97,6 +97,7 @@ struct Configuration {
     config_sha256: String,
     state_sha256: String,
     plan: Plan,
+    conditions: Option<Conditions>,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +105,7 @@ pub(crate) struct Bound {
     pub config: String,
     pub trace_sha256: String,
     pub plan: Plan,
+    pub conditions: Option<Conditions>,
 }
 
 pub(crate) fn load(path: &Path, config: Option<&str>, spec: &Assay) -> Result<Bound> {
@@ -176,9 +178,62 @@ pub(crate) fn load(path: &Path, config: Option<&str>, spec: &Assay) -> Result<Bo
             }
         }
     }
+    if let Some(group) = &c.conditions {
+        ensure!(
+            !group.tests.is_empty() && group.sha256 == Conditions::digest(&plan, &group.tests),
+            "invalid conditions digest"
+        );
+    }
     Ok(Bound {
+        conditions: c.conditions,
         config: name,
         trace_sha256: doc.trace_sha256,
         plan,
     })
+}
+
+/// Optional diagnostic strata, independent of the simulated molecule.
+/// Coordinates are one-based and refer to FASTQ orientation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Conditions {
+    pub sha256: String,
+    pub tests: Vec<Test>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Test {
+    /// One-based position of a same-symbol equality in the ordered plan.
+    pub check: usize,
+    pub when: Vec<Anchor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Anchor {
+    Fixed {
+        read: String,
+        start: usize,
+        bases: String,
+    },
+    Onlist {
+        read: String,
+        start: usize,
+        width: usize,
+    },
+}
+
+impl Conditions {
+    pub fn digest(plan: &Plan, tests: &[Test]) -> String {
+        hash(&("onlist-equality/1", &plan.plan_sha256, tests))
+    }
+}
+
+/// A complete word traversed in either direction, without skipped cycles.
+pub(crate) fn word_start(cycles: &[[usize; 2]], side: usize) -> Option<usize> {
+    let start = cycles.iter().map(|pair| pair[side]).min()?;
+    let mut positions = cycles.iter().map(|pair| pair[side]);
+    let span = start..start.checked_add(cycles.len())?;
+    (positions.clone().eq(span.clone()) || positions.by_ref().eq(span.rev())).then_some(start)
 }
